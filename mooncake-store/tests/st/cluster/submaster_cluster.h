@@ -38,13 +38,18 @@ struct SubmasterClusterOptions {
     // Number of etcd members to launch (1 or 3).
     uint32_t numEtcd = 1;
     uint64_t etcdQuotaBytes = 1024ULL * 1024 * 1024;
-    // Number of mooncake_master processes started in the etcd HA cluster.
+    // Number of mooncake_master processes started with --ha_mode=submaster.
     uint32_t numMasters = 3;
+    // --submaster_standby_copies (1 or 2).
+    uint32_t standbyCopies = 1;
+    // --expected_submaster_count: members counted by the control quorum.
+    // 0 derives it from numMasters.
+    uint32_t expectedSubmasterCount = 0;
     // Give every master its own MOONCAKE_HOST_ID so co-located processes are
     // treated as different hosts by the cross-host standby rule.
     bool assignDistinctHostIds = true;
-    // Start etcd and the masters from SetUp(). Cases that need
-    // node-by-node control clear this flag and
+    // Start etcd + masters from SetUp() and wait for the partition layout to
+    // become stable. Cases that need node-by-node control clear this flag and
     // drive the cluster themselves (yuanrong liveness-check pattern).
     bool startClusterInSetUp = true;
     // Allocate a cvm_http_port per master (/partitions, /rebalance, ...).
@@ -61,7 +66,7 @@ struct SubmasterClusterOptions {
     // must be dedicated to the suite: clients auto-discover the only /cvm/*
     // namespace of the etcd they point at.
     std::string etcdEndpoints;
-    // Seconds Start() may take to wait for the registered masters.
+    // Seconds Start() may take to reach a stable, serving partition layout.
     int startupTimeoutSecs = 120;
     // Working directory of the cluster (logs, etcd data, master stores).
     // Defaults to GetTestCaseDataDir().
@@ -109,7 +114,8 @@ class SubmasterCluster {
     // Human readable reason of the last failed cluster operation.
     std::string LastFailure() const;
 
-    // Starts etcd and every master, then waits for their roles to settle.
+    // Starts etcd and every master, then blocks until the 1024 partitions are
+    // kStable and all primaries are serving (yuanrong: cluster_->Start()).
     bool Start();
     // Idempotent. SIGTERMs every node and escalates to SIGKILL after 15 s.
     bool Shutdown();
@@ -144,6 +150,8 @@ class SubmasterCluster {
     // Every started, non-terminated master has registered and settled as a
     // serving primary or standby.
     bool WaitAllMastersReady(int timeoutSecs);
+    // All 1024 partitions exist in kStable and their primaries are serving.
+    bool WaitPartitionsStable(int timeoutSecs);
 
     uint32_t MasterCount() const {
         return static_cast<uint32_t>(masters_.size());

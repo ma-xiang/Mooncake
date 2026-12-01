@@ -1,8 +1,8 @@
 # ST (system test) suite of the submaster HA architecture.
 #
 # Same idea as yuanrong-datasystem tests/st: every case owns a real
-# multi-process cluster (etcd + N mooncake_master processes) and drives
-# it through real clients, so the suite is
+# multi-process cluster (etcd + N mooncake_master processes started with
+# --ha_mode=submaster) and drives it through real clients, so the suite is
 # only built with etcd support enabled (STORE_USE_ETCD=ON).
 #
 # Run it with:  ctest -L st            (or the binaries under
@@ -17,8 +17,9 @@ endif()
 # etcd view helpers) plus the base fixture.
 file(GLOB ST_CLUSTER_SRCS CONFIGURE_DEPENDS
      "${CMAKE_CURRENT_SOURCE_DIR}/cluster/*.cpp")
-add_library(st_cluster STATIC ${ST_CLUSTER_SRCS} common.cpp)
-# gtest is PUBLIC: st_common.h derives the fixture from ::testing::Test, so the
+add_library(st_cluster STATIC ${ST_CLUSTER_SRCS} common.cpp
+                              submaster/submaster_test_base.cpp)
+# gtest is PUBLIC: common.h derives the fixture from ::testing::Test, so the
 # include directories of the gtest target are needed to compile this library.
 target_link_libraries(
   st_cluster PUBLIC mooncake_store ${ETCD_WRAPPER_LIB} JsonCpp::JsonCpp

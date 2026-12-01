@@ -17,7 +17,7 @@
 // Base fixture of the submaster ST suite, the counterpart of
 // yuanrong-datasystem tests/st/common.h:
 //
-//   testing::Test -> ClusterTest -> concrete cases
+//   testing::Test -> ClusterTest -> SubmasterTestBase -> concrete cases
 //
 // A case declares the cluster it needs in SetClusterSetupOptions(); SetUp()
 // builds the cluster, arms the kill timer and starts the processes, and
@@ -78,7 +78,8 @@ class ClusterTest : public ::testing::Test {
     // (yuanrong: ExternalClusterTest::Init). Skips the case when the node
     // binaries are not available.
     void Init();
-    // Launches etcd and every master, then waits for their roles to settle.
+    // Launches etcd plus every master and blocks until the 1024 partitions
+    // are kStable (yuanrong: cluster_->Start()).
     void StartCluster();
     void StartEtcdCluster() {
         ASSERT_TRUE(cluster_->StartEtcd()) << cluster_->LastFailure();

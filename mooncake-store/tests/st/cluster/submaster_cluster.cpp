@@ -24,6 +24,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <set>
 #include <sstream>
 #include <system_error>
 #include <thread>
@@ -264,7 +265,10 @@ bool SubmasterCluster::Start() {
             return false;
         }
     }
-    return WaitAllMastersReady(opts_.startupTimeoutSecs);
+    if (!WaitAllMastersReady(opts_.startupTimeoutSecs)) {
+        return false;
+    }
+    return WaitPartitionsStable(opts_.startupTimeoutSecs);
 }
 
 bool SubmasterCluster::Shutdown() {
@@ -472,9 +476,14 @@ std::vector<std::string> SubmasterCluster::BuildMasterArgs(
         {"enable_ha", "true"},
         {"ha_backend_type", "etcd"},
         {"etcd_endpoints", EtcdEndpoints()},
+        {"ha_mode", "submaster"},
         {"cluster_id", ns_},
         {"enable_oplog", "true"},
-        {"submaster_count", std::to_string(opts_.numMasters)},
+        {"expected_submaster_count",
+         std::to_string(opts_.expectedSubmasterCount != 0
+                            ? opts_.expectedSubmasterCount
+                            : opts_.numMasters)},
+        {"submaster_standby_copies", std::to_string(opts_.standbyCopies)},
         {"metrics_port", std::to_string(node.metricsPort)},
         {"cvm_http_port", std::to_string(node.cvmHttpPort)},
         {"root_fs_dir",
@@ -694,6 +703,74 @@ bool SubmasterCluster::WaitAllMastersReady(int timeoutSecs) {
         }
     }
     return true;
+}
+
+bool SubmasterCluster::WaitPartitionsStable(int timeoutSecs) {
+    // Surface unexpected exits immediately. A deliberately stopped primary
+    // must be replaced in the layout before the remaining cluster is ready.
+    std::string death;
+    const bool stable = WaitForExpectedResult(
+        [&] {
+            for (uint32_t i = 0; i < masters_.size(); ++i) {
+                if (masters_[i].expectedRunning && !IsMasterAlive(i)) {
+                    const auto status = MasterExitStatus(i, 0);
+                    death = "master " + std::to_string(i) + " exited (status " +
+                            (status ? std::to_string(*status) : "unknown") +
+                            ") while the partition layout was converging";
+                    return true;  // stop waiting; reported below
+                }
+            }
+            std::vector<cvm::PartitionAssign> assigns;
+            ViewVersionId version = 0;
+            if (cvm::EtcdViewStore::LoadAllPartitionAssigns(
+                    ns_, assigns, version) != ErrorCode::OK) {
+                return false;
+            }
+            if (assigns.size() != cvm::kPartitionCount) {
+                return false;
+            }
+            std::set<std::string> primaries;
+            for (const auto &assign : assigns) {
+                if (assign.state !=
+                    static_cast<int32_t>(cvm::PartitionState::kStable)) {
+                    return false;
+                }
+                primaries.insert(assign.primary_id);
+            }
+            cvm::RouteTable table;
+            std::string raw;
+            if (cvm::EtcdViewStore::LoadRouteTable(ns_, table, raw) !=
+                    ErrorCode::OK ||
+                table.entries.size() != cvm::kPartitionCount) {
+                return false;
+            }
+            for (const auto& assign : assigns) {
+                if (assign.partition_id >= table.entries.size()) {
+                    return false;
+                }
+                const auto& route = table.entries[assign.partition_id];
+                if (route.partition_id != assign.partition_id ||
+                    route.owner_id != assign.primary_id ||
+                    route.epoch != assign.epoch ||
+                    route.state != assign.state) {
+                    return false;
+                }
+            }
+            for (const auto &node : masters_) {
+                if (primaries.erase(node.id) != 0 &&
+                    (!node.expectedRunning ||
+                     !AdminHealthOf(node.index).serviceReady)) {
+                    return false;
+                }
+            }
+            return primaries.empty();
+        },
+        timeoutSecs * 1000, 500);
+    if (!death.empty()) {
+        return Fail(death);
+    }
+    return stable || Fail("partitions did not become stable within " +
+                          std::to_string(timeoutSecs) + "s");
 }
 
 }  // namespace st
