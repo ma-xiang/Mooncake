@@ -2,11 +2,13 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
 #include <ylt/coro_http/coro_http_server.hpp>
 
+#include "cvm/cvm_types.h"
 #include "types.h"
 #include "vsegment/partition_quota_planner.h"
 
@@ -53,7 +55,7 @@ class CvmHttpServer {
     // 为响应体；校验失败 INVALID_PARAMS、rank 未分配 ETCD_KEY_NOT_EXIST、
     // 并发冲突 ETCD_TRANSACTION_FAIL。
     ErrorCode TriggerReshard(uint32_t rank, const std::string& target_master_id,
-                             std::string& out_json);
+                             std::string& out_json, bool force = false);
 
     // 管理员在线规划并发布 vsegment 配额快照（等价 vsegment_quota_planner
     // 的自动发现 + --publish 路径；etcd_endpoints / cluster_namespace 取本
@@ -68,6 +70,11 @@ class CvmHttpServer {
 
    private:
     void InitRoutes();
+    ErrorCode UpdateControl(
+        const std::function<ErrorCode(RebalanceControl&)>& update);
+    ErrorCode QueueMigrations(const std::vector<PinnedRank>& requests,
+                              bool pin);
+    std::string PlanRebalance() const;
 
     Config config_;
     std::unique_ptr<coro_http::coro_http_server> server_;

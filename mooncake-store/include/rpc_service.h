@@ -406,6 +406,10 @@ class WrappedMasterService {
     // ring-adopt staging 期间的编排入口，三态语义见
     // MasterService::AdoptMaterializeFromDeadOwner。Internal（supervisor
     // 调用），NOT an RPC endpoint.
+    ErrorCode MaterializeCvmRank(
+        uint32_t rank, uint64_t epoch,
+        const std::vector<StandbyObjectEntry>& objects,
+        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments);
     ErrorCode AdoptMaterializeFromDeadOwner(const std::string& source_id,
                                             bool& stream_present);
 
@@ -428,6 +432,8 @@ class WrappedMasterService {
     // ownership summary so peers can verify the inter-master channel.
     tl::expected<InterMasterHandshakeResponse, ErrorCode>
     InterMasterHandshake();
+    tl::expected<bool, ErrorCode> InterMasterEtcdOutage(
+        const std::string& cluster, const std::string& master_id);
 
     // Current number of CVM slots owned by this submaster (0 until the
     // ownership resolver has populated the local lookup). Forwarded to the

@@ -1,9 +1,11 @@
 #include "master_service.h"
+#include "ha/oplog/oplog_batch_codec.h"
 #include "config/replica_selection_config.h"
 
 #include <array>
 #include <cassert>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -52,15 +54,16 @@
 #ifdef USE_NOF
 #include "nof/nvmeof_initiator.h"
 #endif
-#ifdef STORE_USE_ETCD
 #include "etcd_helper.h"
-#include "ha/kv/etcd_ha_kv_backend.h"
-#include "cvm/etcd_view_store.h"
 #include "cvm/cvm_keys.h"
+#include "cvm/etcd_view_store.h"
+#ifdef STORE_USE_ETCD
+#include "ha/kv/etcd_ha_kv_backend.h"
 #endif
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/ordered_oplog_writer.h"
 #include "ha/oplog/oplog_applier.h"
+#include "ha/oplog/partition_oplog_replica.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "hot_standby_service.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
@@ -611,6 +614,7 @@ MasterService::MasterService(const MasterServiceConfig& config)
                            config.dynamic_replication_admission_qps_threshold,
                            config.dynamic_replication_max_memory_replicas),
       ha_backend_type_(config.ha_backend_type),
+      submaster_ha_(config.ha_mode == "submaster"),
       ha_backend_connstring_(config.ha_backend_connstring),
       enable_oplog_(config.enable_ha && config.enable_oplog &&
                     ha::HaBackendSupportsOpLog(config.ha_backend_type)),
@@ -641,12 +645,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
                                                     local_ssd_manager_)),
       force_inplace_upsert_(config.put_start_discard_timeout_sec == 0 &&
                             config.put_start_release_timeout_sec == 0),
-      put_start_discard_timeout_sec_(force_inplace_upsert_
-                                         ? DEFAULT_PUT_START_DISCARD_TIMEOUT
-                                         : config.put_start_discard_timeout_sec),
-      put_start_release_timeout_sec_(force_inplace_upsert_
-                                         ? DEFAULT_PUT_START_RELEASE_TIMEOUT
-                                         : config.put_start_release_timeout_sec),
+      put_start_discard_timeout_sec_(
+          force_inplace_upsert_ ? DEFAULT_PUT_START_DISCARD_TIMEOUT
+                                : config.put_start_discard_timeout_sec),
+      put_start_release_timeout_sec_(
+          force_inplace_upsert_ ? DEFAULT_PUT_START_RELEASE_TIMEOUT
+                                : config.put_start_release_timeout_sec),
       offloading_queue_limit_(config.offloading_queue_limit),
       task_manager_(config.task_manager_config),
       batch_oplog_writer_factory_(
@@ -1220,6 +1224,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
         std::make_unique<KvEventPublisher>(BuildKvEventConfig(config));
     kv_track_tenant_epochs_ = KvEventsEnabled();
 
+    if (submaster_ha_ && config.enable_oplog_snapshot) {
+        partition_snapshot_store_ = SnapshotObjectStore::Create(
+            ParseSnapshotObjectStoreType(config.snapshot_object_store_type));
+    }
     if (enable_oplog_ && !cluster_id_.empty()) {
         if (config.ha_backend_connstring.empty()) {
             LOG(INFO) << "Skipping automatic batch-record OpLog writer "
@@ -1766,9 +1774,7 @@ ErrorCode LoadEffectivePartitionRoute(
 }  // namespace
 
 ErrorCode MasterService::StartSlotOwnerHeartbeat() {
-    const bool kv_partition_enabled =
-        enable_ha_ && ha_backend_type_ == "etcd" && !master_id_.empty() &&
-        !cluster_id_.empty();
+    const bool kv_partition_enabled = submaster_ha_;
     if (!kv_partition_enabled) {
         return ErrorCode::OK;
     }
@@ -1849,7 +1855,7 @@ ErrorCode MasterService::StartSlotOwnerHeartbeat() {
         }
         return slots;
     };
-    hb_config.lease_id = cvm_lease_id_;
+    hb_config.lease_id = cvm_lease_id();
     // live primary → live primary 元数据交接（§15.7 RPC 直传）：释放端把对象
     // 元数据 stage 到内存等新 owner 拉取，获得端经 InterMasterRpc 直传拉取导
     // 入并回 ack。数据字节始终留在 segment，不搬移。
@@ -1914,6 +1920,18 @@ static constexpr std::chrono::seconds kVSegmentAutoPlanMinRetryInterval{10};
 // 写入失败不致命：最坏退化为该次活动未被记录，planner 端仍有零段/段数不足
 // 校验兜底。mount 为低频端点，一次小 value Put 可忽略。
 void MasterService::NoteVSegmentMountActivity() {
+    if (submaster_ha_) {
+        const int64_t now =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        auto last = last_mount_activity_ms_.load(std::memory_order_relaxed);
+        if ((last != 0 && now - last < 1000) ||
+            !last_mount_activity_ms_.compare_exchange_strong(
+                last, now, std::memory_order_relaxed)) {
+            return;
+        }
+    }
     const auto key = cvm::VSegmentMountActivityKey(cluster_id_);
     const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                             std::chrono::system_clock::now().time_since_epoch())
@@ -2498,8 +2516,7 @@ void MasterService::MaybeSpawnVSegmentInit() {
 }
 
 ErrorCode MasterService::StartInterMasterRpc() {
-    const bool cvm_enabled = enable_ha_ && ha_backend_type_ == "etcd" &&
-                             !master_id_.empty() && !cluster_id_.empty();
+    const bool cvm_enabled = submaster_ha_;
     if (!cvm_enabled) {
         return ErrorCode::OK;
     }
@@ -2842,7 +2859,8 @@ MasterService::BuildSlotMetadataExport(uint16_t slot, bool require_not_owned) {
 tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
 MasterService::BuildSlotMetadataExportBatch(uint16_t first_slot,
                                             uint16_t last_slot,
-                                            bool require_not_owned) {
+                                            bool require_not_owned,
+                                            std::string_view migration_target) {
     if (first_slot > last_slot || last_slot >= cvm::SlotCount())
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     std::shared_ptr<vsegment::VSegmentService> service;
@@ -2851,6 +2869,16 @@ MasterService::BuildSlotMetadataExportBatch(uint16_t first_slot,
         service = vsegment_service_;
     }
     std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+    if (require_not_owned && !migration_target.empty() && cvm_controller_ &&
+        ordered_oplog_writer_) {
+        const auto groups = cvm_controller_->GetCachedSlotGroupCount();
+        if (groups != 0) {
+            const auto rank = cvm::SlotToRank(first_slot, groups);
+            if (!ordered_oplog_writer_->IsRankDrained(rank)) {
+                return tl::make_unexpected(ErrorCode::SLOT_MIGRATING);
+            }
+        }
+    }
     std::vector<SlotMetadataExport> batch;
     const size_t count = static_cast<size_t>(last_slot) - first_slot + 1;
     batch.reserve(count);
@@ -2858,8 +2886,21 @@ MasterService::BuildSlotMetadataExportBatch(uint16_t first_slot,
     for (uint32_t slot = first_slot; slot <= last_slot; ++slot) {
         const auto key = static_cast<uint16_t>(slot);
         if (require_not_owned &&
-            CheckSlotServiceability(key) != ErrorCode::SLOT_NOT_OWNED)
-            continue;
+            CheckSlotServiceability(key) != ErrorCode::SLOT_NOT_OWNED) {
+            const auto groups = cvm_controller_
+                                    ? cvm_controller_->GetCachedSlotGroupCount()
+                                    : 0;
+            cvm::RingSlotAssign assignment;
+            if (groups == 0 || migration_target.empty() ||
+                !cvm_controller_->GetCachedRingSlotAssign(
+                    cvm::SlotToRank(key, groups), assignment) ||
+                assignment.primary_id != master_id_ ||
+                assignment.migrating_to_id != migration_target ||
+                assignment.state !=
+                    static_cast<int32_t>(cvm::SlotState::kMigrating)) {
+                continue;
+            }
+        }
         {
             std::lock_guard<std::mutex> staged_lock(
                 pending_slot_exports_mutex_);
@@ -2978,8 +3019,9 @@ MasterService::InterMasterExportSlotBatch(
 tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
 MasterService::InterMasterExportSlotBatchGated(
     uint16_t first_slot, uint16_t last_slot,
-    const std::string& /*requester_master_id*/) {
-    return BuildSlotMetadataExportBatch(first_slot, last_slot, true);
+    const std::string& requester_master_id) {
+    return BuildSlotMetadataExportBatch(first_slot, last_slot, true,
+                                        requester_master_id);
 }
 
 ErrorCode MasterService::DropSlotMetadataRange(uint16_t first_slot,
@@ -3486,138 +3528,31 @@ bool MasterService::DriveReshardIntent(const cvm::ReshardIntent& intent) {
     ViewVersionId version = 0;
     ErrorCode err = cvm::EtcdViewStore::LoadRingSlotAssign(cluster_id_, rank,
                                                            assign, version);
-    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
-        // 空 rank 原生认领（§16.15.3）：key 不存在 = 从未分配，无迁移阶段，
-        // kKeyNotExists 事务声明本机为 primary（并发认领仅一个成功）。空段
-        // 无元数据可拉，slot 就绪由心跳 gained→on_slot_acquired 路径完成。
-        cvm::RingSlotAssign created;
-        created.rank = rank;
-        created.primary_id = master_id_;
-        created.state = static_cast<int32_t>(cvm::SlotState::kStable);
-        created.epoch = 1;  // CreateRingSlotAssign 守卫：epoch=0 视为未设置
-        err = cvm::EtcdViewStore::CreateRingSlotAssign(cluster_id_, created);
-        if (err == ErrorCode::ETCD_TRANSACTION_FAIL) {
-            LOG(WARNING) << "DriveReshardIntent: claim race lost rank=" << rank
-                         << ", discarding intent";
-            return true;  // 他人已认领，本意图失效
-        }
-        if (err != ErrorCode::OK) {
-            return false;
-        }
-        LOG(INFO) << "DriveReshardIntent: claimed empty rank=" << rank
-                  << " primary=" << master_id_;
-        return true;
-    }
-    if (err != ErrorCode::OK) {
-        return false;  // etcd 瞬时故障，下一轮重试
+    if (err != ErrorCode::OK || assign.migrating_to_id != master_id_ ||
+        assign.state != static_cast<int32_t>(cvm::SlotState::kMigrating)) {
+        return false;
     }
     {
         std::lock_guard<std::mutex> lock(reshard_inflight_mutex_);
         reshard_inflight_[rank] = assign.epoch;
     }
-
     if (assign.primary_id != master_id_) {
-        if (assign.primary_id != intent.source_primary_id) {
-            // 意图记录的源已非当前 owner（源死亡被晋升覆盖 / 管理员改判）。
-            // 意图永久不可满足 → 失效，删（返回 true）——否则每 5s 扫描
-            // 重复 WARNING 刷屏且永不清理。需要迁移由管理员重新发起
-            // （§16.16.7）。
-            LOG(WARNING) << "DriveReshardIntent: source no longer owner, "
-                            "discarding stale intent rank="
-                         << rank
-                         << " intent_source=" << intent.source_primary_id
-                         << " current_owner=" << assign.primary_id;
-            return true;
-        }
-        if (static_cast<cvm::SlotState>(assign.state) ==
-                cvm::SlotState::kMigrating &&
-            assign.migrating_to_id != master_id_) {
-            // 他方迁移进行中（同 rank 互斥，§16.19.1）：epoch 已被并发推进，
-            // 本意图永久排队无意义 → 失效删除；需要时管理员重发。
-            LOG(WARNING) << "DriveReshardIntent: another migration in "
-                            "progress, discarding stale intent rank="
-                         << rank << " migrating_to=" << assign.migrating_to_id;
-            return true;
-        }
-        // 阶段1：CAS kMigrating（migrating_to=本机）。源 watch 即时冻结该段
-        // 写（§16.19.3），读继续由源服务。kMigrating 语义下
-        // AdoptRankViaCAS 不删 intent（本路径的配套状态）。
-        cvm::RingSlotAssign migrating;
-        err = cvm::EtcdViewStore::AdoptRankViaCAS(
-            cluster_id_, rank, assign.epoch, assign.primary_id,
-            cvm::SlotState::kMigrating, master_id_, migrating, nullptr,
-            "reshard begin", assign.primary_id, /*success_as_warning=*/false,
-            /*clear_intent=*/false);
-        if (err == ErrorCode::STALE_ROUTE) {
-            return false;  // 他方已动，下一轮重读
-        }
-        if (err != ErrorCode::OK) {
+        if (assign.primary_id != intent.source_primary_id ||
+            !inter_master_rpc_) {
             return false;
         }
-        assign = migrating;
-        // 阶段2：CAS 切 owner（primary=本机, kStable）。客户端读路由原子切到
-        // 本机；写冻结窗口持续到安装完成（§16.19.4，目标侧 expected 但
-        // 未 ready 期间返回 SLOT_MIGRATING）。standby 列表保留在 rank 上
-        // （nullptr 不替换），配对回放由 CvmController 重绑。intent 保留
-        // （clear_intent=false）：阶段3 安装/阶段4 ack 未完成前是断点续传
-        // 依据，driver 全流程完成后才删。
-        cvm::RingSlotAssign owned;
-        err = cvm::EtcdViewStore::AdoptRankViaCAS(
-            cluster_id_, rank, assign.epoch, master_id_,
-            cvm::SlotState::kStable, std::string(), owned, nullptr,
-            "reshard owner switch", assign.primary_id,
-            /*success_as_warning=*/false, /*clear_intent=*/false);
-        if (err != ErrorCode::STALE_ROUTE && err != ErrorCode::OK) {
-            return false;
-        }
-        // STALE：他方已切（如晋升覆盖），下一轮重读后走下方恢复路径。
-    } else if (static_cast<cvm::SlotState>(assign.state) ==
-               cvm::SlotState::kMigrating) {
-        // 断点续传重入：阶段1 后崩溃（owner 仍源、kMigrating 指向本机）→
-        // 补切 owner。
-        if (assign.migrating_to_id != master_id_) {
-            // 本机持有但正迁往他方（管理员改判）→ 本意图失效，删除。
-            LOG(WARNING) << "DriveReshardIntent: rank owned by me but "
-                            "migrating away, discarding stale intent rank="
-                         << rank << " migrating_to=" << assign.migrating_to_id;
-            return true;
-        }
-        cvm::RingSlotAssign owned;
-        err = cvm::EtcdViewStore::AdoptRankViaCAS(
-            cluster_id_, rank, assign.epoch, master_id_,
-            cvm::SlotState::kStable, std::string(), owned, nullptr,
-            "reshard resume", assign.primary_id, /*success_as_warning=*/false,
-            /*clear_intent=*/false);
-        if (err != ErrorCode::OK) {
-            return false;
-        }
+        // The donor exports this probe only after observing its write barrier.
+        const auto barrier = inter_master_rpc_->ExportSlotBatchGated(
+            intent.source_primary_id, first_slot, first_slot, master_id_);
+        return barrier && barrier->size() == 1 &&
+               cvm_controller_->ReportRankReady(rank, assign.epoch) ==
+                   ErrorCode::OK;
     }
-    // owner==本机且 kStable：阶段2 已完成（安装后崩溃 / ack 后残留）→
-    // 重放拉取 + 安装（幂等：重复 key 跳过）+ 补 ack。
 
     // 阶段3：段级拉快照 + 安装。
     err = ImportSlotRangeFrom(intent.source_primary_id, rank, first_slot,
                               last_slot);
     if (err != ErrorCode::OK) {
-        // 失败分类：源已消亡（lease 过期，masters/ 无记录）→ 元数据不可达，
-        // 按「空元数据 + 客户端重建」收尾（与 §15.7 单 slot 交接的
-        // old_owner_gone 语义一致）；已安装部分保留，缺口由客户端重写补齐。
-        // 源仍存活 → 瞬时故障，下一轮重试。
-        if (!intent.source_primary_id.empty() &&
-            intent.source_primary_id != master_id_) {
-            std::vector<cvm::MasterRegistration> masters;
-            ViewVersionId masters_version = 0;
-            if (cvm::EtcdViewStore::LoadAllMasters(
-                    cluster_id_, masters, masters_version) == ErrorCode::OK &&
-                !cvm::IsMemberAlive(masters, intent.source_primary_id)) {
-                LOG(ERROR) << "DriveReshardIntent: source died mid-reshard, "
-                              "finalizing rank with already-installed "
-                              "metadata (gaps rebuilt by clients) rank="
-                           << rank << " source=" << intent.source_primary_id;
-                MarkSlotsReady(slots);
-                return true;
-            }
-        }
         return false;
     }
     MarkSlotsReady(slots);
@@ -3641,7 +3576,8 @@ bool MasterService::DriveReshardIntent(const cvm::ReshardIntent& intent) {
               << first_slot << "," << last_slot
               << "] source=" << intent.source_primary_id
               << " target=" << master_id_;
-    return true;
+    return cvm_controller_->ReportRankReady(rank, assign.epoch) ==
+           ErrorCode::OK;
 }
 
 void MasterService::ReshardDriverLoop() {
@@ -3665,17 +3601,7 @@ void MasterService::ReshardDriverLoop() {
                 }
                 ++mine;
                 if (DriveReshardIntent(intent)) {
-                    const ErrorCode del =
-                        cvm::EtcdViewStore::DeleteReshardIntent(cluster_id_,
-                                                                intent.rank);
-                    if (del == ErrorCode::OK) {
-                        ++completed;
-                    } else {
-                        LOG(WARNING) << "ReshardDriverLoop: delete intent "
-                                        "failed rank="
-                                     << intent.rank << " err=" << del
-                                     << " (will re-drive)";
-                    }
+                    ++completed;
                 }
             }
             pending = completed < mine;
@@ -4103,9 +4029,9 @@ void MasterService::PublishSegmentOwnerForCvm(const Segment& segment) {
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count();
-    if (cvm_lease_id_ != 0) {
+    if (const auto lease = cvm_lease_id(); lease != 0) {
         err = cvm::EtcdViewStore::SaveMountEntryWithLease(
-            cluster_id_, master_id_, mount, cvm_lease_id_);
+            cluster_id_, master_id_, mount, lease);
     } else {
         // Fallback: write persistent MountEntry without lease.
         const std::string key =
@@ -4527,8 +4453,7 @@ std::vector<uint16_t> MasterService::ResolveOwnedSlotsForCvm() {
     // 启用判定必须用「存在归属记录」而非 G>0：旧集群（§15）的 cluster_meta
     // 反序列化后 G 也落默认 1，用 G 判定会把旧集群 primary 误判为 standby
     // （0 slot）。
-    if (cvm_controller_ != nullptr &&
-        cvm_controller_->HasCachedRingSlotAssigns()) {
+    if (cvm_controller_ != nullptr) {
         // 单锁快照（含 G）：与 vsegment 路由 / 客户端 router 的归属判定
         // 同源，并消除原「逐 rank 单点查询」的多次加锁开销。语义与原
         // 实现等价（rank 越界记录由 RankOwnedSlots 防御性返回空剔除，
@@ -4864,6 +4789,22 @@ bool MasterService::OwnsSlot(uint16_t slot) const {
 }
 
 ErrorCode MasterService::CheckSlotServiceability(uint16_t slot) const {
+    if (cvm_controller_) {
+        const auto groups = cvm_controller_->GetCachedSlotGroupCount();
+        cvm::RingSlotAssign assignment;
+        if (groups == 0 ||
+            !cvm_controller_->GetCachedRingSlotAssign(
+                cvm::SlotToRank(slot, groups), assignment) ||
+            assignment.primary_id != master_id_) {
+            return ErrorCode::SLOT_NOT_OWNED;
+        }
+        if (assignment.state ==
+                static_cast<int32_t>(cvm::SlotState::kMigrating) &&
+            (assignment.migrating_to_id.empty() ||
+             assignment.migrating_to_id == master_id_)) {
+            return ErrorCode::SLOT_MIGRATING;
+        }
+    }
     std::shared_lock<std::shared_mutex> lock(owned_slots_mutex_);
     if (!owned_slots_ready_) {
         return ErrorCode::OK;  // partition 未启用或尚未解析，放行
@@ -4928,6 +4869,27 @@ ErrorCode MasterService::CheckSlotWritable(uint16_t slot) const {
     if (svc != ErrorCode::OK) {
         return svc;  // SLOT_MIGRATING（gaining）/ SLOT_NOT_OWNED 原样透传
     }
+    if (cvm_controller_ != nullptr && !cvm_controller_->AllowsCachedWrites()) {
+        static std::atomic<int64_t> last_fence_warn_ms{0};
+        const int64_t now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        int64_t last = last_fence_warn_ms.load(std::memory_order_relaxed);
+        if (now_ms - last >= 10000 &&
+            last_fence_warn_ms.compare_exchange_strong(
+                last, now_ms, std::memory_order_relaxed)) {
+            LOG(WARNING) << "write rejected: submaster self-fenced (etcd "
+                            "lease not renewed for "
+                         << cvm_controller_->GetMillisSinceLastKeepalive()
+                         << "ms), master_id=" << master_id_;
+        }
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    if (cvm_controller_ && ordered_oplog_writer_ &&
+        !ordered_oplog_writer_->IsAccepting()) {
+        return ErrorCode::TASK_PENDING_LIMIT_EXCEEDED;
+    }
     if (cvm_controller_ != nullptr) {
         const uint32_t group_count = cvm_controller_->GetCachedSlotGroupCount();
         cvm::RingSlotAssign assign;
@@ -4935,8 +4897,7 @@ ErrorCode MasterService::CheckSlotWritable(uint16_t slot) const {
             cvm_controller_->GetCachedRingSlotAssign(
                 cvm::SlotToRank(slot, group_count), assign) &&
             static_cast<cvm::SlotState>(assign.state) ==
-                cvm::SlotState::kMigrating &&
-            assign.migrating_to_id != master_id_) {
+                cvm::SlotState::kMigrating) {
             return ErrorCode::SLOT_MIGRATING;  // 迁出 barrier：冻结写
         }
     }
@@ -7957,9 +7918,7 @@ tl::expected<void, ErrorCode> MasterService::MaterializeReplayedState(
     // deployments have no slot partition and keep the full set.
     std::vector<StandbyObjectEntry> owned_objects;
     const std::vector<StandbyObjectEntry>* objects_to_install = &objects;
-    const bool kv_partition_enabled =
-        enable_ha_ && ha_backend_type_ == "etcd" && !master_id_.empty() &&
-        !cluster_id_.empty();
+    const bool kv_partition_enabled = submaster_ha_;
     if (kv_partition_enabled) {
         const std::vector<uint16_t> owned_slots = ResolveOwnedSlotsForCvm();
         if (!owned_slots.empty()) {
@@ -10207,10 +10166,11 @@ auto MasterService::PutEndInternal(const UUID& client_id,
     const auto& key = object_meta.key;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
-#ifdef STORE_USE_ETCD
-    if (!OwnsSlot(cvm::KeySlot(object_id.tenant_id, object_id.user_key)))
-        return tl::make_unexpected(ErrorCode::SLOT_NOT_OWNED);
-#endif
+    if (const auto route = CheckSlotWritable(
+            cvm::KeySlot(object_id.tenant_id, object_id.user_key));
+        route != ErrorCode::OK) {
+        return tl::make_unexpected(route);
+    }
     SpDiag::PerfPoint pt_shard_lock_wait(
         PerfKey::MASTER_PUT_END_SHARD_LOCK_WAIT, SpDiag::PerfLevel::MODULE);
     pt_shard_lock_wait.Start();
@@ -10497,7 +10457,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     // re-registering its SSD after a master restart), so only the slot owner
     // may take it; otherwise a non-owner would hold a ghost LOCAL_DISK object.
     if (const ErrorCode svc =
-            CheckSlotServiceability(cvm::KeySlot(normalized_tenant, key));
+            CheckSlotWritable(cvm::KeySlot(normalized_tenant, key));
         svc != ErrorCode::OK) {
         LOG(WARNING) << "AddReplica: rejected non-owned slot key=" << key
                      << " error=" << toString(svc) << " client=" << client_id;
@@ -10619,10 +10579,11 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
-#ifdef STORE_USE_ETCD
-    if (!OwnsSlot(cvm::KeySlot(object_id.tenant_id, object_id.user_key)))
-        return tl::make_unexpected(ErrorCode::SLOT_NOT_OWNED);
-#endif
+    if (const auto route = CheckSlotWritable(
+            cvm::KeySlot(object_id.tenant_id, object_id.user_key));
+        route != ErrorCode::OK) {
+        return tl::make_unexpected(route);
+    }
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
         MC_LOG(INFO) << "key=" << key << ", info=object_not_found";
@@ -12402,6 +12363,11 @@ auto MasterService::RemoveObject(const std::string& key,
     -> tl::expected<void, ErrorCode> {
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
+    if (const auto route = CheckSlotWritable(
+            cvm::KeySlot(object_id.tenant_id, object_id.user_key));
+        route != ErrorCode::OK) {
+        return tl::make_unexpected(route);
+    }
     MetadataAccessorRW accessor(this, object_id);
     if (!accessor.Exists()) {
         VLOG(1) << "key=" << key << ", error=object_not_found";
@@ -12673,6 +12639,12 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
     const auto now = std::chrono::system_clock::now();
     for (size_t original_idx = 0; original_idx < keys.size(); ++original_idx) {
         const std::string& key = keys[original_idx];
+        const auto route =
+            CheckSlotWritable(cvm::KeySlot(normalized_tenant, key));
+        if (route != ErrorCode::OK) {
+            results[original_idx] = tl::make_unexpected(route);
+            continue;
+        }
         // Every check and the erase run under the key's lock, so a
         // concurrent write on this key cannot slip between them.
         MetadataAccessorRW accessor(this,
@@ -13576,7 +13548,7 @@ auto MasterService::NotifyOffloadSuccess(
         // 放行，行为不变。校验同时覆盖成功与 NACK（data_size<0）两条路径。
         const uint16_t slot = cvm::KeySlot(request_object_id.tenant_id,
                                            request_object_id.user_key);
-        const ErrorCode svc = CheckSlotServiceability(slot);
+        const ErrorCode svc = CheckSlotWritable(slot);
         if (svc != ErrorCode::OK) {
             // 双投清理：slot 已不归本机，但若该 task 由本机派发（本机存在
             // 该对象的 offloading_task 状态），worker 会把通知额外投回本机
@@ -14501,7 +14473,7 @@ auto MasterService::PromotionAllocStart(
     // The promotion task and its staged replica live only at the slot owner;
     // a misrouted AllocStart is rejected and the worker retries at its source
     // master.
-    if (const ErrorCode svc = CheckSlotServiceability(
+    if (const ErrorCode svc = CheckSlotWritable(
             cvm::KeySlot(object_id.tenant_id, object_id.user_key));
         svc != ErrorCode::OK) {
         LOG(WARNING) << "PromotionAllocStart: rejected non-owned slot key="
@@ -14646,7 +14618,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     {
         const uint16_t slot =
             cvm::KeySlot(object_id.tenant_id, object_id.user_key);
-        const ErrorCode svc = CheckSlotServiceability(slot);
+        const ErrorCode svc = CheckSlotWritable(slot);
         if (svc != ErrorCode::OK) {
             LOG(WARNING) << "NotifyPromotionSuccess: rejected non-owned slot"
                          << " key=" << key << " slot=" << (int)slot
@@ -14780,7 +14752,7 @@ auto MasterService::NotifyPromotionFailure(const UUID& client_id,
     {
         const uint16_t slot =
             cvm::KeySlot(object_id.tenant_id, object_id.user_key);
-        const ErrorCode svc = CheckSlotServiceability(slot);
+        const ErrorCode svc = CheckSlotWritable(slot);
         if (svc != ErrorCode::OK) {
             LOG(WARNING) << "NotifyPromotionFailure: rejected non-owned slot"
                          << " key=" << key << " slot=" << (int)slot
@@ -17307,6 +17279,173 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     return std::string(result.begin(), result.end());
 }
 
+ErrorCode MasterService::PreparePartitionOpLogEntry(OpLogEntry& entry) {
+    if (!cvm_controller_ || !cvm_controller_->AllowsCachedWrites()) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    uint16_t slot = 0;
+    const bool vsegment_entry = entry.op_type == OpType::VSEGMENT_STATE ||
+                                entry.op_type == OpType::VSEGMENT_RESERVE ||
+                                entry.op_type == OpType::VSEGMENT_RELEASE;
+    if (vsegment_entry) {
+        unsigned parsed = 0;
+        const auto* end = entry.object_key.data() + entry.object_key.size();
+        const auto result =
+            std::from_chars(entry.object_key.data(), end, parsed);
+        if (result.ec != std::errc() || result.ptr != end ||
+            parsed >= cvm::SlotCount()) {
+            return ErrorCode::OK;
+        }
+        slot = static_cast<uint16_t>(parsed);
+    } else if (entry.op_type == OpType::PUT_END ||
+               entry.op_type == OpType::PUT_REVOKE ||
+               entry.op_type == OpType::REMOVE ||
+               entry.op_type == OpType::LEASE_RENEW ||
+               entry.op_type == OpType::OBJECT_STORAGE_MUTATION) {
+        slot = cvm::KeySlot(TenantId(entry.tenant_id), entry.object_key);
+    } else {
+        return ErrorCode::OK;
+    }
+    const auto groups = cvm_controller_->GetCachedSlotGroupCount();
+    if (groups == 0) {
+        return ErrorCode::SLOT_MIGRATING;
+    }
+    cvm::RingSlotAssign assign;
+    const auto rank = cvm::SlotToRank(slot, groups);
+    if (!cvm_controller_->GetCachedRingSlotAssign(rank, assign) ||
+        assign.primary_id != master_id_) {
+        return ErrorCode::SLOT_NOT_OWNED;
+    }
+    if (assign.state == static_cast<int32_t>(cvm::SlotState::kMigrating) &&
+        (!vsegment_entry || assign.migrating_to_id != master_id_)) {
+        return ErrorCode::SLOT_MIGRATING;
+    }
+    entry.cvm_rank = rank;
+    entry.cvm_owner_epoch = assign.epoch;
+    return ErrorCode::OK;
+}
+
+ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
+                                                  HaKvBackend& backend) {
+    if (!cvm_controller_) {
+        return ErrorCode::ETCD_TRANSACTION_FAIL;
+    }
+    if (cvm_controller_->IsSelfFenced()) {
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    struct StreamBatch {
+        uint64_t epoch{0};
+        std::vector<OpLogEntry> entries;
+    };
+    std::map<uint32_t, StreamBatch> streams;
+    for (const auto& entry : batch.entries) {
+        auto& stream = streams[entry.cvm_rank];
+        if (!stream.entries.empty() && stream.epoch != entry.cvm_owner_epoch) {
+            return ErrorCode::ETCD_TRANSACTION_FAIL;
+        }
+        stream.epoch = entry.cvm_owner_epoch;
+        stream.entries.push_back(entry);
+    }
+
+    using Compare = EtcdHelper::TxnCompareKind;
+    std::vector<EtcdHelper::TxnCompare> compares{
+        {cvm::MasterRegistrationKey(cluster_id_, master_id_),
+         Compare::kCreateRevisionEquals,
+         {},
+         cvm_controller_->RegistrationRevision()}};
+    std::vector<EtcdHelper::TxnPut> puts;
+    for (const auto& [rank, stream] : streams) {
+        const std::string source = rank == UINT32_MAX
+                                       ? "global/" + master_id_
+                                       : PartitionOpLogSourceId(rank);
+        if (rank != UINT32_MAX) {
+            compares.push_back(
+                {cvm::RankOpLogFenceKey(cluster_id_, rank),
+                 Compare::kValueEquals,
+                 cvm::RankOpLogFenceValue(master_id_, stream.epoch)});
+        }
+
+        const auto prefix_key = BuildDurablePrefixKey(cluster_id_, source);
+        auto& pending = partition_oplog_pending_[rank];
+        if (pending.local_batch_id != batch.batch_id ||
+            pending.owner_epoch != stream.epoch) {
+            if (!pending.prefix_valid || pending.owner_epoch != stream.epoch) {
+                pending.previous_value.clear();
+                const auto read =
+                    backend.Get(prefix_key, pending.previous_value);
+                if (read != ErrorCode::OK &&
+                    read != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                    return read;
+                }
+                pending.prefix = {};
+                if (read == ErrorCode::OK &&
+                    !DecodeDurablePrefix(pending.previous_value,
+                                         &pending.prefix)) {
+                    return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+                }
+                pending.prefix_valid = true;
+            }
+            if (pending.prefix.batch_id == UINT64_MAX ||
+                pending.prefix.last_seq > UINT64_MAX - stream.entries.size()) {
+                return ErrorCode::INVALID_PARAMS;
+            }
+            OpLogBatchRecord record;
+            record.batch_id = pending.prefix.batch_id + 1;
+            record.first_seq = pending.prefix.last_seq + 1;
+            record.last_seq = pending.prefix.last_seq + stream.entries.size();
+            record.entries = stream.entries;
+            for (size_t i = 0; i < record.entries.size(); ++i) {
+                record.entries[i].sequence_id = record.first_seq + i;
+            }
+            pending.local_batch_id = batch.batch_id;
+            pending.owner_epoch = stream.epoch;
+            pending.batch_key =
+                BuildBatchRecordKey(cluster_id_, record.batch_id, source);
+            pending.batch_value = EncodeOpLogBatchRecord(record);
+            pending.next_prefix = {record.batch_id, record.last_seq};
+        }
+        compares.push_back({prefix_key,
+                            pending.previous_value.empty()
+                                ? Compare::kKeyNotExists
+                                : Compare::kValueEquals,
+                            pending.previous_value});
+        compares.push_back({pending.batch_key, Compare::kKeyNotExists});
+        puts.push_back({pending.batch_key, pending.batch_value});
+        puts.push_back({prefix_key, EncodeDurablePrefix(pending.next_prefix)});
+    }
+
+    auto err = EtcdHelper::TxnCompareAndPut(compares, puts);
+    if (err == ErrorCode::ETCD_OPERATION_ERROR ||
+        err == ErrorCode::ETCD_TRANSACTION_FAIL) {
+        // A timeout may have committed the whole transaction. Batch keys are
+        // immutable and retain the exact records built for this retry.
+        bool all_match = true;
+        for (const auto& [rank, stream] : streams) {
+            const auto& pending = partition_oplog_pending_.at(rank);
+            std::string value;
+            const auto read = backend.Get(pending.batch_key, value);
+            if (read != ErrorCode::OK &&
+                read != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                return read;
+            }
+            all_match = all_match && read == ErrorCode::OK &&
+                        value == pending.batch_value;
+        }
+        if (all_match) {
+            err = ErrorCode::OK;
+        }
+    }
+    if (err == ErrorCode::OK) {
+        for (const auto& [rank, stream] : streams) {
+            auto& pending = partition_oplog_pending_.at(rank);
+            pending.prefix = pending.next_prefix;
+            pending.previous_value = EncodeDurablePrefix(pending.prefix);
+            pending.batch_value.clear();
+        }
+    }
+    return err;
+}
+
 ErrorCode MasterService::InitializeBatchOpLogWriter(
     std::shared_ptr<HaKvBackend> backend, bool require_fenced_writer) {
     if (!backend || !backend->SupportsTxn()) {
@@ -17318,45 +17457,49 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
         return ErrorCode::INVALID_PARAMS;
     }
 
-    // CVM deployments write per-master streams whatever the submaster count;
-    // non-CVM single-leader HA keeps the unpartitioned stream (batch
-    // snapshots, compaction). Standbys derive the same namespace
-    // (ha::OpLogSourceId).
-    const bool per_master_streams = enable_ha_ && ha_backend_type_ == "etcd" &&
-                                    !master_id_.empty() && !cluster_id_.empty();
-    auto storage = std::make_unique<OpLogBatchStorage>(
-        cluster_id_, *backend,
-        ha::OpLogSourceId(master_id_, per_master_streams));
-    DurablePrefix durable_prefix;
-    ErrorCode err = storage->InitDurablePrefix(durable_prefix);
-    if (err != ErrorCode::OK) {
-        return err;
-    }
-    if (require_fenced_writer) {
-        err = storage->ClaimProducerView(view_version_);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to claim producer view for batch OpLog "
-                       << "writer: " << toString(err);
-            return err;
-        }
-    }
-
+    std::unique_ptr<OpLogBatchStorage> storage;
     OrderedOpLogWriterConfig writer_config;
     writer_config.max_entries_per_batch = oplog_batch_max_entries_;
-    writer_config.initial_durable_prefix = durable_prefix;
-    OpLogBatchStorage* storage_ptr = storage.get();
-    const ViewVersionId producer_view_version = view_version_;
-    OrderedOpLogWriter::WriteBatchFn write_batch =
-        [storage_ptr, require_fenced_writer, producer_view_version](
-            const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
-            if (require_fenced_writer) {
-                return storage_ptr->WriteBatchAndAdvancePrefix(
-                    batch, expected_prefix, producer_view_version);
-            }
-            return storage_ptr->WriteBatchAndAdvancePrefix(batch,
-                                                           expected_prefix);
+    OrderedOpLogWriter::WriteBatchFn write_batch;
+    if (submaster_ha_) {
+        // The ordered queue preserves service callbacks and multi-key group
+        // atomicity. Each source receives independently resequenced records.
+        writer_config.max_entries_per_batch =
+            std::min<size_t>(writer_config.max_entries_per_batch, 24);
+        writer_config.max_buffered_bytes = 256ULL * 1024 * 1024;
+        writer_config.buffer_during_retry = true;
+        writer_config.prepare_entry = [this](OpLogEntry& entry) {
+            return PreparePartitionOpLogEntry(entry);
         };
+        write_batch = [this, backend](const OpLogBatchRecord& batch,
+                                      const DurablePrefix&) {
+            return WritePartitionOpLogBatch(batch, *backend);
+        };
+    } else {
+        storage = std::make_unique<OpLogBatchStorage>(cluster_id_, *backend);
+        auto err =
+            storage->InitDurablePrefix(writer_config.initial_durable_prefix);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        if (require_fenced_writer) {
+            err = storage->ClaimProducerView(view_version_);
+            if (err != ErrorCode::OK) {
+                return err;
+            }
+        }
+        auto* storage_ptr = storage.get();
+        const auto producer_view = view_version_;
+        write_batch = [storage_ptr, require_fenced_writer, producer_view](
+                          const OpLogBatchRecord& batch,
+                          const DurablePrefix& expected_prefix) {
+            return require_fenced_writer
+                       ? storage_ptr->WriteBatchAndAdvancePrefix(
+                             batch, expected_prefix, producer_view)
+                       : storage_ptr->WriteBatchAndAdvancePrefix(
+                             batch, expected_prefix);
+        };
+    }
     auto writer =
         batch_oplog_writer_factory_(writer_config, std::move(write_batch));
     if (!writer) {
@@ -17508,69 +17651,100 @@ ErrorCode MasterService::RecoverStateFromOpLogStream(
 // 一次性触发；本进程内 oplog_replay_finalized_sources_ 定局登记保证
 // 不会二次重放）。瞬态失败有界重试——rank 未迁移的快重启场景下这是
 // 唯一自愈点（ImportSlotMetadata 不会重触），放弃重试即空态 serve。
-tl::expected<bool, ErrorCode> MasterService::TrySelfRecoverFromOpLog() {
-    if (!enable_oplog_) {
-        return false;
+ErrorCode MasterService::MaterializeCvmRank(
+    uint32_t rank, uint64_t epoch,
+    const std::vector<StandbyObjectEntry>& objects,
+    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments) {
+    if (!cvm_controller_) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    // Self-recovery replays this master's own per-master stream, which exists
-    // in every CVM deployment. Non-CVM single-leader HA writes the
-    // unpartitioned stream and recovers through standby promotion instead.
-    const bool per_master_streams = enable_ha_ && ha_backend_type_ == "etcd" &&
-                                    !master_id_.empty() && !cluster_id_.empty();
-    if (ha::OpLogSourceId(master_id_, per_master_streams).empty()) {
-        return false;
+    std::lock_guard<std::mutex> lock(oplog_replay_mutex_);
+    if (const auto installed = materialized_cvm_epochs_.find(rank);
+        installed != materialized_cvm_epochs_.end() &&
+        installed->second == epoch) {
+        return ErrorCode::OK;
     }
-    std::vector<StandbyObjectEntry> objects;
+    cvm::RingSlotAssign assignment;
+    if (!cvm_controller_->GetCachedRingSlotAssign(rank, assignment) ||
+        assignment.epoch != epoch || assignment.primary_id != master_id_) {
+        return ErrorCode::STALE_ROUTE;
+    }
+    const auto groups = cvm_controller_->GetCachedSlotGroupCount();
+    if (groups == 0 || rank >= groups) {
+        return ErrorCode::STALE_ROUTE;
+    }
+    std::vector<StandbyObjectEntry> rank_objects;
+    for (const auto& object : objects) {
+        auto [tenant, key] = ResolveStandbyObject(object);
+        if (tenant.IsValid() &&
+            cvm::SlotToRank(cvm::KeySlot(tenant, key), groups) == rank) {
+            rank_objects.push_back(object);
+        }
+    }
+    std::vector<cvm::SegmentDescriptor> descriptors;
+    ViewVersionId revision = 0;
+    const auto descriptor_error = cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+        cluster_id_, descriptors, revision);
+    if (descriptor_error != ErrorCode::OK) {
+        return descriptor_error;
+    }
     std::vector<StandbySegmentInfo> segments;
-    std::vector<vsegment::PartitionVSegmentSnapshot> vsegment_partitions;
-    bool stream_present = false;
-    ErrorCode err = ErrorCode::OK;
-    constexpr int kMaxSelfRecoverAttempts = 3;
-    for (int attempt = 1; attempt <= kMaxSelfRecoverAttempts; ++attempt) {
-        objects.clear();
-        segments.clear();
-        vsegment_partitions.clear();
-        err = RecoverStateFromOpLogStream(master_id_, stream_present, objects,
-                                          segments, vsegment_partitions);
+    for (const auto& descriptor : descriptors) {
+        const bool memory = descriptor.medium == "REGISTERED_MEMORY" ||
+                            descriptor.medium == "DRAM";
+        // The segment handoff will import local-disk/NoF allocation views
+        // through their existing mount protocol.
+        if (memory) {
+            segments.push_back({descriptor.segment_name,
+                                descriptor.te_endpoint,
+                                descriptor.capacity,
+                                true,
+                                {}});
+        }
+    }
+    const auto materialized =
+        MaterializeReplayedState(rank_objects, segments, vsegments);
+    if (!materialized) {
+        return materialized.error();
+    }
+    materialized_cvm_epochs_[rank] = epoch;
+    return ErrorCode::OK;
+}
+
+tl::expected<bool, ErrorCode> MasterService::TrySelfRecoverFromOpLog() {
+    if (!submaster_ha_ || !enable_oplog_ || !cvm_controller_ ||
+        !batch_oplog_kv_backend_) {
+        return false;
+    }
+    bool recovered = false;
+    const auto view = cvm_controller_->BuildRingSlotsView();
+    for (const auto& assignment : view.assigns()) {
+        if (assignment.primary_id != master_id_ ||
+            assignment.state != static_cast<int32_t>(cvm::SlotState::kStable)) {
+            continue;
+        }
+        PartitionOpLogReplica replica(cluster_id_, assignment.rank,
+                                      *batch_oplog_kv_backend_,
+                                      partition_snapshot_store_.get());
+        auto err = replica.Restore(master_id_);
         if (err == ErrorCode::OK) {
-            break;
+            err = replica.CatchUp();
         }
-        LOG(WARNING) << "self oplog replay attempt=" << attempt
-                     << " failed, master_id=" << master_id_
-                     << ", err=" << toString(err);
-        if (attempt < kMaxSelfRecoverAttempts) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        if (err != ErrorCode::OK) {
+            return tl::make_unexpected(err);
         }
-    }
-    if (err != ErrorCode::OK) {
-        LOG(ERROR) << "self oplog replay failed after "
-                   << kMaxSelfRecoverAttempts << " attempts:"
-                   << " master_id=" << master_id_ << ", err=" << toString(err);
-        return tl::make_unexpected(err);
-    }
-    if (stream_present &&
-        (!objects.empty() || !segments.empty() || !vsegment_partitions.empty())) {
-        LOG(INFO) << "self oplog replay: restoring recovered state, master_id="
-                  << master_id_ << ", objects=" << objects.size()
-                  << ", segments=" << segments.size()
-                  << ", vsegment_partitions=" << vsegment_partitions.size();
-        const auto materialized =
-            MaterializeReplayedState(objects, segments, vsegment_partitions);
-        if (!materialized) {
-            LOG(ERROR) << "self oplog replay materialization failed, master_id="
-                       << master_id_ << ", err="
-                       << toString(materialized.error());
-            return tl::make_unexpected(materialized.error());
+        if (replica.stream_present()) {
+            std::vector<StandbyObjectEntry> objects;
+            replica.SnapshotObjects(objects);
+            err = MaterializeCvmRank(assignment.rank, assignment.epoch, objects,
+                                     replica.VSegments());
+            if (err != ErrorCode::OK) {
+                return tl::make_unexpected(err);
+            }
+            recovered = true;
         }
     }
-    // A source must only be finalized after its recovered state is applied.
-    // Otherwise an unsuccessful materialization prevents a subsequent retry.
-    {
-        std::lock_guard<std::mutex> lock(oplog_replay_mutex_);
-        oplog_replay_finalized_sources_.insert(master_id_);
-    }
-    return stream_present &&
-           (!objects.empty() || !segments.empty() || !vsegment_partitions.empty());
+    return recovered;
 }
 
 // 前置条件：仅限 slot 导入屏障期调用（ImportSlotMetadata 在
@@ -17579,6 +17753,9 @@ tl::expected<bool, ErrorCode> MasterService::TrySelfRecoverFromOpLog() {
 // 不定局，由下轮 heartbeat 的 ImportSlotMetadata 重试自然兜底。
 tl::expected<bool, ErrorCode> MasterService::TryRecoverFromDeadOwnerOpLog(
     const std::string& source_id) {
+    if (submaster_ha_) {
+        return false;
+    }
     if (!enable_oplog_ || source_id.empty()) {
         return false;
     }

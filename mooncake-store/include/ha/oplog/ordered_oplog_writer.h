@@ -22,6 +22,9 @@ struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
+    std::function<ErrorCode(OpLogEntry&)> prepare_entry;
+    bool buffer_during_retry{false};
+    size_t max_buffered_bytes{0};
 };
 
 enum class OrderedOpLogWriterTerminalReason {
@@ -109,6 +112,7 @@ class OrderedOpLogWriter {
     async_simple::Future<ErrorCode> AwaitDurable(uint64_t sequence);
 
     bool IsAccepting() const;
+    bool IsRankDrained(uint32_t rank) const;
     bool IsCallbackThread() const;
     // Waits for storage durability, independently of the callback queue.
     ErrorCode WaitDurable(uint64_t sequence_id,

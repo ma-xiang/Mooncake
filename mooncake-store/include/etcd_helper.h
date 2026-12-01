@@ -63,6 +63,13 @@ class EtcdHelper {
      * @param revision_id: Output param, the create revision id of the key.
      * @return: Error code.
      */
+    // read_revision is also available when the key is absent.
+    static bool ProbeQuorum(std::string_view key, int timeout_ms);
+    static ErrorCode GetRevisioned(std::string_view key, bool serializable,
+                                   std::string& value,
+                                   EtcdRevisionId& mod_revision,
+                                   EtcdRevisionId& read_revision);
+
     static ErrorCode CreateWithLease(const char* key, const size_t key_size,
                                      const char* value, const size_t value_size,
                                      EtcdLeaseId lease_id,
@@ -104,6 +111,7 @@ class EtcdHelper {
         kKeyNotExists = 1,
         // Compare the key's creation revision to expected_revision.
         kCreateRevisionEquals = 2,
+        kModRevisionEquals = 3,
     };
 
     struct TxnCompare {
@@ -168,6 +176,7 @@ class EtcdHelper {
      * @return: Error code.
      */
     static ErrorCode KeepAlive(EtcdLeaseId lease_id);
+    static ErrorCode KeepAliveOnce(EtcdLeaseId lease_id, int timeout_ms);
 
     /*
      * @brief Cancel a lease keep alive. Returning error means
@@ -296,6 +305,14 @@ class EtcdHelper {
      * @param prefix_size: The size of the prefix in bytes.
      * @return: Error code.
      */
+    // Exact watch. The caller owns a unique cancellation handle. Types 3
+    // and 4 report compaction and progress, respectively.
+    static ErrorCode WatchKeyFromRevision(
+        std::string_view key, std::string_view handle,
+        EtcdRevisionId start_revision, void* callback_context,
+        void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                         int64_t));
+
     static ErrorCode CancelWatchWithPrefix(const char* prefix,
                                            const size_t prefix_size);
 

@@ -134,7 +134,7 @@ OpLogBatchStandbyPollResult OpLogBatchStandbyReader::PollBatches(
 
     // A proven cursor needs no historical batch read: its batch may have
     // been pruned when the floor equals the durable prefix.
-    if (floor == prefix.batch_id && prefix.batch_id == last_applied_batch_id_ &&
+    if (prefix.batch_id == last_applied_batch_id_ &&
         last_scanned_batch_last_seq_ == prefix.last_seq &&
         applier_.GetExpectedSequenceId() > 0 &&
         applier_.GetExpectedSequenceId() - 1 == prefix.last_seq) {

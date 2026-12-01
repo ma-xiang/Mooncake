@@ -115,8 +115,10 @@ struct MasterRegistration {
     // 谁先注册 revision 越小。NOT 序列化进 value（YLT_REFL 不含此字段），
     // 由 LoadAllMasters 从 key 元数据填充。
     int64_t create_revision{0};
+    std::string host_id;
 };
-YLT_REFL(MasterRegistration, master_id, address, role, registered_at_ms);
+YLT_REFL(MasterRegistration, master_id, address, role, registered_at_ms,
+         host_id);
 
 // 确定性 primary 排序键（先到先得）：按 etcd create_revision 升序，谁先注册
 // 谁排前；revision 缺失或相等的退化时按 master_id 稳定排序，保证节点/客户端
@@ -169,6 +171,11 @@ YLT_REFL(RingMeta, submaster_count, slot_group_count, slot_count);
 // 槽位组归属记录（rank 是 key 里的稳定值，value 内冗余供校验）。
 // 不绑任何 lease：liveness 由 masters/{id} 的 lease 唯一承担（§16.14.4），
 // 本结构只保存归属状态；owner 变更统一走 epoch CAS（fencing token）。
+struct CvmWriteFence {
+    std::string master_id;
+    EtcdRevisionId term{0};
+};
+
 struct RingSlotAssign {
     uint32_t rank{0};                     // 槽位组索引 0..G-1（冗余，读取时校验 key 与 value 一致，防写错槽）
     std::string primary_id;               // 当前 serving 该段的 primary master_id（兼管时同一 primary_id 出现在多个 rank）
@@ -176,9 +183,62 @@ struct RingSlotAssign {
     int32_t state{0};                     // SlotState: kStable=0 / kMigrating=1（P2 恒 kStable，为 P4 reshard 预留）
     std::string migrating_to_id;          // reshard 目标 primary（kStable 时为空）
     uint64_t epoch{0};                    // 乐观锁版本号，owner 每次切换 +1（跨代 fencing）
+    std::string recovery_source_id;
 };
-YLT_REFL(RingSlotAssign, rank, primary_id, standby_ids, state,
-         migrating_to_id, epoch);
+YLT_REFL(RingSlotAssign, rank, primary_id, standby_ids, state, migrating_to_id,
+         epoch, recovery_source_id);
+
+struct RouteEntry {
+    uint32_t rank{0};
+    std::string owner_id;
+    std::string owner_address;
+    uint64_t epoch{0};
+    int32_t state{0};
+    std::string migrating_to_address;
+
+    friend bool operator==(const RouteEntry&, const RouteEntry&) = default;
+};
+YLT_REFL(RouteEntry, rank, owner_id, owner_address, epoch, state,
+         migrating_to_address);
+
+struct RouteTable {
+    uint64_t version{0};
+    uint32_t partition_count{0};
+    uint32_t slot_count{0};
+    std::vector<RouteEntry> entries;
+};
+YLT_REFL(RouteTable, version, partition_count, slot_count, entries);
+
+inline bool SameRouteContent(const RouteTable& a, const RouteTable& b) {
+    return a.partition_count == b.partition_count &&
+           a.slot_count == b.slot_count && a.entries == b.entries;
+}
+
+struct PinnedRank {
+    uint32_t rank{0};
+    std::string target_id;
+    bool force{false};
+};
+YLT_REFL(PinnedRank, rank, target_id, force);
+
+struct RankSnapshotJob {
+    uint32_t rank{0};
+    uint64_t owner_epoch{0};
+    std::string executor_id;
+    int64_t created_at_ms{0};
+    std::string leader_id;
+    EtcdRevisionId leader_term{0};
+};
+YLT_REFL(RankSnapshotJob, rank, owner_epoch, executor_id, created_at_ms,
+         leader_id, leader_term);
+
+struct RebalanceControl {
+    bool paused{false};
+    std::vector<PinnedRank> pinned;
+    std::vector<PinnedRank> manual_queue;
+    uint64_t request_seq{0};
+};
+YLT_REFL(RebalanceControl, paused, pinned, manual_queue, request_seq);
 
 // ---------------------------------------------------------------------------
 // reshard 意图（§16.19.1），持久化于 /cvm/{ns}/reshard_intent/{rank}。

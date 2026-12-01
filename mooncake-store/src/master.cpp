@@ -461,6 +461,14 @@ DEFINE_uint32(submaster_count, 1,
               "Maximum number of simultaneously serving submaster in the "
               "cluster (CVM quota coordination, first-come-first-served). "
               "Masters ranked beyond this limit are demoted to standby.");
+DEFINE_uint32(expected_submaster_count, 0,
+              "Number of submasters the deployment runs. In ring mutual-"
+              "standby mode partition_count (submaster_count) is raised to "
+              "this value at bootstrap. 0 uses the live member count.");
+DEFINE_uint32(
+    submaster_standby_copies, 1,
+    "Number of cross-host standbys per rank in submaster mode (1 or 2).");
+DEFINE_string(ha_mode, "single_master", "HA mode: single_master | submaster.");
 DEFINE_uint32(cvm_http_port, 0,
               "Port for the CVM external HTTP API (CvmHttpServer). 0 keeps it "
               "disabled.");
@@ -837,6 +845,14 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
                             FLAGS_master_view_lease_ttl_sec);
     default_config.GetString("cluster_id", &master_config.cluster_id,
                              FLAGS_cluster_id);
+    default_config.GetUInt32("expected_submaster_count",
+                             &master_config.expected_submaster_count,
+                             FLAGS_expected_submaster_count);
+    default_config.GetUInt32("submaster_standby_copies",
+                             &master_config.submaster_standby_copies,
+                             FLAGS_submaster_standby_copies);
+    default_config.GetString("ha_mode", &master_config.ha_mode,
+                             FLAGS_ha_mode);
     default_config.GetBool("enable_oplog", &master_config.enable_oplog,
                            FLAGS_enable_oplog);
     default_config.GetBool(
@@ -1388,6 +1404,21 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.submaster_count = FLAGS_submaster_count;
     }
+    if ((google::GetCommandLineFlagInfo("expected_submaster_count", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.expected_submaster_count =
+            FLAGS_expected_submaster_count;
+    }
+    if ((google::GetCommandLineFlagInfo("submaster_standby_copies", &info) &&
+         !info.is_default)) {
+        master_config.submaster_standby_copies = FLAGS_submaster_standby_copies;
+    }
+    if ((google::GetCommandLineFlagInfo("ha_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.ha_mode = FLAGS_ha_mode;
+    }
     if ((google::GetCommandLineFlagInfo("cvm_http_port", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1904,6 +1935,23 @@ int main(int argc, char* argv[]) {
 
     const std::string ha_backend_connstring =
         ResolveHABackendConnstring(master_config);
+    if (master_config.ha_mode != "single_master" &&
+        master_config.ha_mode != "submaster") {
+        LOG(ERROR) << "--ha_mode must be single_master or submaster";
+        return 1;
+    }
+    if (master_config.ha_mode == "submaster" &&
+        (!master_config.enable_ha || master_config.ha_backend_type != "etcd" ||
+         master_config.cluster_id.empty() ||
+         master_config.local_hostname.empty() ||
+         master_config.submaster_count == 0 ||
+         master_config.submaster_standby_copies < 1 ||
+         master_config.submaster_standby_copies > 2)) {
+        LOG(ERROR) << "--ha_mode=submaster requires etcd HA, cluster_id, "
+                      "a master address, submaster_count >= 1 and 1 or 2 "
+                      "standby copies";
+        return 1;
+    }
     if (master_config.enable_ha && ha_backend_connstring.empty()) {
         LOG(FATAL) << "HA backend connection string must be set when "
                    << "enable_ha is true, backend_type="

@@ -79,6 +79,24 @@ TEST(PartitionRouterTest, RouteUsesKeySlot) {
     EXPECT_EQ(*router.Route(tenant, key), "m-target");
 }
 
+TEST(PartitionRouterTest, RoutesToDonorAndKeepsMigrationTargetReachable) {
+    partition::PartitionRouter router;
+    cvm::RouteTable table;
+    table.slot_count = cvm::SlotCount();
+    table.partition_count = 1;
+    table.entries.push_back({0, "donor-id", "donor:50052", 3,
+                             static_cast<int32_t>(cvm::SlotState::kMigrating),
+                             "receiver:50052"});
+    ASSERT_EQ(router.LoadRouteTable(table), ErrorCode::OK);
+    EXPECT_EQ(router.ResolveSubmaster(0), "donor:50052");
+    EXPECT_EQ(router.GetAllPrimaryAddresses(),
+              (std::vector<std::string>{"donor:50052", "receiver:50052"}));
+
+    table.entries.push_back(table.entries.front());
+    EXPECT_EQ(router.LoadRouteTable(table), ErrorCode::INVALID_PARAMS);
+    EXPECT_EQ(router.ResolveSubmaster(0), "donor:50052");
+}
+
 TEST(PartitionRouterTest, ClearAndSize) {
     partition::PartitionRouter router;
     router.LoadSlotOwners({MakeOwner(10, "m-a"), MakeOwner(20, "m-b")});

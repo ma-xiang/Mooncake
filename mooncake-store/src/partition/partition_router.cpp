@@ -33,10 +33,41 @@ void PartitionRouter::LoadSlotOwners(
         // 走 slot_to_submaster_ 兜底分支。
         group_count_ = 1;
         rank_to_primary_.clear();
+        migration_targets_.clear();
         slot_to_submaster_ = std::move(next);
     }
     LOG(INFO) << "PartitionRouter loaded " << valid << " slot->submaster"
               << " entries (input " << owners.size() << " SlotOwner records)";
+}
+
+ErrorCode PartitionRouter::LoadRouteTable(const cvm::RouteTable& table) {
+    if (table.slot_count != cvm::SlotCount() || table.partition_count == 0 ||
+        table.partition_count > table.slot_count) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    std::vector<std::string> owners(table.partition_count);
+    std::vector<bool> seen(table.partition_count);
+    std::vector<std::string> migration_targets;
+    for (const auto& entry : table.entries) {
+        if (entry.rank >= owners.size() || seen[entry.rank] ||
+            entry.epoch == 0 || entry.owner_id.empty() ||
+            entry.owner_address.empty() ||
+            (entry.state != static_cast<int32_t>(cvm::SlotState::kStable) &&
+             entry.state != static_cast<int32_t>(cvm::SlotState::kMigrating))) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+        seen[entry.rank] = true;
+        owners[entry.rank] = entry.owner_address;
+        if (!entry.migrating_to_address.empty()) {
+            migration_targets.push_back(entry.migrating_to_address);
+        }
+    }
+    SharedMutexLocker locker(&mutex_);
+    group_count_ = table.partition_count;
+    rank_to_primary_ = std::move(owners);
+    migration_targets_ = std::move(migration_targets);
+    slot_to_submaster_.clear();
+    return ErrorCode::OK;
 }
 
 ErrorCode PartitionRouter::LoadFromEtcdSnapshot(
@@ -92,6 +123,7 @@ ErrorCode PartitionRouter::LoadFromEtcdSnapshot(
             SharedMutexLocker locker(&mutex_);
             group_count_ = group_count;
             rank_to_primary_ = std::move(rank_to_primary);
+            migration_targets_.clear();
             slot_to_submaster_.clear();
         }
         LOG(INFO) << "PartitionRouter loaded ring_slots route: groups="
@@ -144,6 +176,7 @@ ErrorCode PartitionRouter::LoadFromEtcdSnapshot(
         SharedMutexLocker locker(&mutex_);
         group_count_ = 1;
         rank_to_primary_.clear();
+        migration_targets_.clear();
         slot_to_submaster_ = std::move(next);
     }
     LOG(INFO) << "PartitionRouter derived " << valid
@@ -212,6 +245,9 @@ std::vector<std::string> PartitionRouter::GetAllPrimaryAddresses() const {
         for (const auto& primary : rank_to_primary_) {
             collect(primary);
         }
+        for (const auto& target : migration_targets_) {
+            collect(target);
+        }
     } else {
         for (const auto& [slot, submaster] : slot_to_submaster_) {
             collect(submaster);
@@ -227,6 +263,7 @@ void PartitionRouter::Clear() {
         old_size = rank_to_primary_.size() + slot_to_submaster_.size();
         group_count_ = 1;
         rank_to_primary_.clear();
+        migration_targets_.clear();
         slot_to_submaster_.clear();
     }
     LOG(INFO) << "PartitionRouter cleared " << old_size << " entries";

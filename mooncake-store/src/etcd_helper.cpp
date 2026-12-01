@@ -105,6 +105,38 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
     return ErrorCode::OK;
 }
 
+bool EtcdHelper::ProbeQuorum(std::string_view key, int timeout_ms) {
+    return EtcdStoreProbeQuorumWrapper(const_cast<char*>(key.data()),
+                                       static_cast<int>(key.size()),
+                                       timeout_ms) == 0;
+}
+
+ErrorCode EtcdHelper::GetRevisioned(std::string_view key, bool serializable,
+                                    std::string& value,
+                                    EtcdRevisionId& mod_revision,
+                                    EtcdRevisionId& read_revision) {
+    char* data = nullptr;
+    int size = 0;
+    GoInt64 mod = 0, read = 0;
+    const int rc = EtcdStoreGetRevisionedWrapper(
+        const_cast<char*>(key.data()), static_cast<int>(key.size()),
+        serializable, &data, &size, &mod, &read);
+    mod_revision = mod;
+    read_revision = read;
+    if (rc == 0) {
+        if (size == 0) {
+            value.clear();
+        } else {
+            value.assign(data, size);
+        }
+    }
+    free(data);
+    if (rc == -2) {
+        return ErrorCode::ETCD_KEY_NOT_EXIST;
+    }
+    return rc == 0 ? ErrorCode::OK : ErrorCode::ETCD_OPERATION_ERROR;
+}
+
 ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
                                       const char* value,
                                       const size_t value_size,
@@ -412,6 +444,12 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::KeepAliveOnce(EtcdLeaseId lease_id, int timeout_ms) {
+    return EtcdStoreKeepAliveOnceWrapper(lease_id, timeout_ms) == 0
+               ? ErrorCode::OK
+               : ErrorCode::ETCD_OPERATION_ERROR;
+}
+
 ErrorCode EtcdHelper::KeepAlive(EtcdLeaseId lease_id) {
     char* err_msg = nullptr;
     int err_code =
@@ -615,6 +653,21 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::WatchKeyFromRevision(
+    std::string_view key, std::string_view handle,
+    EtcdRevisionId start_revision, void* callback_context,
+    void (*callback)(void*, const char*, size_t, const char*, size_t, int,
+                     int64_t)) {
+    char* message = nullptr;
+    const int rc = EtcdStoreWatchKeyFromRevisionWrapper(
+        const_cast<char*>(key.data()), static_cast<int>(key.size()),
+        const_cast<char*>(handle.data()), static_cast<int>(handle.size()),
+        start_revision, callback_context, reinterpret_cast<void*>(callback),
+        &message);
+    free(message);
+    return rc == 0 ? ErrorCode::OK : ErrorCode::ETCD_OPERATION_ERROR;
+}
+
 ErrorCode EtcdHelper::CancelWatchWithPrefix(const char* prefix,
                                             const size_t prefix_size) {
     char* err_msg = nullptr;
@@ -699,6 +752,19 @@ ErrorCode EtcdHelper::Get(const char* key, const size_t key_size,
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
+bool EtcdHelper::ProbeQuorum(std::string_view, int) { return false; }
+
+ErrorCode EtcdHelper::GetRevisioned(std::string_view, bool, std::string&,
+                                    EtcdRevisionId&, EtcdRevisionId&) {
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::WatchKeyFromRevision(
+    std::string_view, std::string_view, EtcdRevisionId, void*,
+    void (*)(void*, const char*, size_t, const char*, size_t, int, int64_t)) {
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
 ErrorCode EtcdHelper::CreateWithLease(const char* key, const size_t key_size,
                                       const char* value,
                                       const size_t value_size,
@@ -757,6 +823,10 @@ ErrorCode EtcdHelper::CancelWatch(const char* key, const size_t key_size) {
     (void)key;
     (void)key_size;
     LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::KeepAliveOnce(EtcdLeaseId, int) {
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 

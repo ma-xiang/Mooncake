@@ -30,9 +30,17 @@ std::string JoinStrings(const std::vector<std::string>& parts) {
 
 }  // namespace
 
-InterMasterRpcClient::InterMasterRpcClient()
-    : pool_accessor_(GetStoreRpcClientIoContextPool(),
-                     detail::MakeMasterRpcClientPoolConfig()) {}
+InterMasterRpcClient::InterMasterRpcClient(bool control_probe)
+    : pool_accessor_(GetStoreRpcClientIoContextPool(), [control_probe] {
+          auto config = detail::MakeMasterRpcClientPoolConfig(control_probe);
+          if (control_probe) {
+              config.client_config.connect_timeout_duration =
+                  std::chrono::milliseconds(200);
+              config.client_config.request_timeout_duration =
+                  std::chrono::milliseconds(200);
+          }
+          return config;
+      }()) {}
 
 InterMasterRpcClient::~InterMasterRpcClient() { Stop(); }
 
@@ -482,6 +490,13 @@ tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::invoke_rpc(
             }
         }());
     return rpc_result;
+}
+
+tl::expected<bool, ErrorCode> InterMasterRpcClient::ProbeEtcdOutage(
+    const std::string& address, const std::string& cluster,
+    const std::string& master_id) {
+    return invoke_rpc<&WrappedMasterService::InterMasterEtcdOutage, bool>(
+        address, cluster, master_id);
 }
 
 // Explicit instantiation is not required: invoke_rpc is only used within

@@ -22,6 +22,8 @@
 #include "ha/leadership/leader_label_reconciler.h"
 #include "ha/kv/ha_kv_backend_factory.h"
 #include "ha/oplog/oplog_batch_storage.h"
+#include "ha/oplog/partition_oplog_replica.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
 #include "ha/oplog/oplog_test_failpoint.h"
 #include "ha/standby_controller.h"
 #include "k8s_lease_helper.h"
@@ -33,6 +35,7 @@
 
 #include "types.h"
 #include "cvm/cvm_controller.h"
+#include "cvm/cvm_keys.h"
 #include "cvm/cvm_service_delegate.h"
 #include "cvm/etcd_view_store.h"
 #include "etcd_helper.h"
@@ -478,6 +481,10 @@ void EnterStandbyMode(
         admin_server, standby_controller,
         cvm_controller ? BuildCvmObservedLeader(cvm_controller) : leader_view,
         sources);
+    if (cvm_controller) {
+        SetRuntimeState(admin_server, MasterRuntimeState::kStandby);
+        return;
+    }
     auto err = standby_controller.StartStandby(sources);
     if (err != ErrorCode::OK) {
         LOG(WARNING) << "Failed to start standby replication: "
@@ -498,15 +505,6 @@ void EnterStandbyMode(
 // downgrade sequence serially after the server unblocks.
 class CvmMembershipCoordinator : public cvm::CvmServiceDelegate {
    public:
-    CvmMembershipCoordinator(std::string cluster_namespace,
-                             std::string master_id)
-        : cluster_namespace_(std::move(cluster_namespace)),
-          master_id_(std::move(master_id)) {}
-
-    void SetLeaseId(EtcdLeaseId lease_id) {
-        lease_id_.store(lease_id, std::memory_order_relaxed);
-    }
-
     // Installed by the serve phase; cleared (empty) when not serving. The
     // signal only stops the coro_rpc server so the serve phase unblocks; the
     // main loop then reads CvmController::GetCurrentRole() and performs the
@@ -541,18 +539,6 @@ class CvmMembershipCoordinator : public cvm::CvmServiceDelegate {
     }
 
     void OnRoleChanged(cvm::MasterRole new_role) override {
-        const EtcdLeaseId lease_id = lease_id_.load(std::memory_order_relaxed);
-        ErrorCode err = cvm::EtcdViewStore::UpdateMasterRole(
-            cluster_namespace_, master_id_, new_role, lease_id);
-        if (err != ErrorCode::OK) {
-            LOG(WARNING) << "CvmMembershipCoordinator: failed to persist role="
-                         << static_cast<int32_t>(new_role)
-                         << " for master_id=" << master_id_ << ": " << err;
-        }
-        LOG(INFO) << "CvmMembershipCoordinator::OnRoleChanged: master_id="
-                  << master_id_ << ", role=" << static_cast<int32_t>(new_role)
-                  << ", lease_id=" << lease_id;
-
         {
             std::lock_guard<std::mutex> lock(mutex_);
             has_pending_role_ = true;
@@ -572,9 +558,6 @@ class CvmMembershipCoordinator : public cvm::CvmServiceDelegate {
     }
 
    private:
-    std::string cluster_namespace_;
-    std::string master_id_;
-    std::atomic<EtcdLeaseId> lease_id_{0};
     std::mutex mutex_;
     std::condition_variable cv_;
     bool has_pending_role_{false};
@@ -616,334 +599,232 @@ MasterSources BuildCvmObservedSources(
     return sources;
 }
 
-// ── 环互备双角色回放运行时（互备 1.3.2）──
-// serve phase 内本机在 serving 自己 rank 的同时，低频拉取（5s）
-// CvmController::GetRingStandbySources（互备 1.3.1）跟随被指派 rank 的
-// OpLog 流。与待命池独占模式的 standby_controller 完全独立：
-//   - 生命周期不相交：standby 模式用待命池控制器（EnterStandbyMode），
-//     serve phase 用本运行时；职责集不相交：phase3 只配未归属成员，
-//     JoinAsStandbyRing（互备 1.1）只配已归属成员。
-//   - 职责集空 → StopStandby；非空未跟随 → StartStandby；集合变化 →
-//     再次 StartStandby（具体实现为动态重绑 UpdateSources：幂等，未运行
-//     等价 Start、源集合不变 no-op、变化 Stop+Start）；未变 → 静默
-//    （5s 轮询无逐周期日志，防刷屏）。
-//   - 起停/重绑仅变更时各一条 INFO；StartStandby 失败 60s 节流 WARNING。
-//   - 开关源：CvmController::StandbyMutualPairingEnabled（与互备 1.1
-//     JoinAsStandbyRing 门控共用同一进程级缓存值，杜绝配对记录与回放
-//     运行时失配）。OFF 时 Start 不启动线程，行为与现状等价。
-//   - 线程模型：自持线程串行调用 GetRingStandbySources / StartStandby /
-//     StopStandby；主线程仅在 Start/Stop 生命周期边界介入（Stop 先
-//     join 线程再停跟随，天然串行）。
-//   - 互备 1.4（staging 领养编排）：同 Loop 每 poll 增量执行
-//     OrchestrateRingAdoptions——检测 ring-adopt staging rank
-//    （FindStagedRingAdoptions）→ 经 wrapped service 物化死 primary 的
-//     OpLog 流（AdoptMaterializeFromDeadOwner，P4 过滤幂等）→ CAS
-//     kMigrating→kStable 收尾（FinalizeRingAdoption）。稳态 staging 集
-//     为空零动作；1.4 全链路（配对→领养→物化→收尾）就绪前开关仍保持
-//     OFF。
+// Follows the partition streams assigned to this node, including when it
+// owns no partition. The serving wrapper is only needed to install an adoption.
 class RingStandbyRuntime {
    public:
     RingStandbyRuntime(const HABackendSpec& spec,
                        const MasterServiceSupervisorConfig& config,
-                       cvm::CvmController* cvm_controller)
-        : spec_(spec), config_(config), cvm_controller_(cvm_controller) {}
+                       cvm::CvmController* controller)
+        : spec_(spec), config_(config), controller_(controller) {}
 
-    ~RingStandbyRuntime() { Stop(); }
-
-    // 单线程生命周期契约：Start/Stop/析构均由 supervisor 主循环同一线程
-    // 串行调用（serve 就绪 → Start，降级序列 → Stop，RunSupervisorLoop
-    // 退出 → 析构）。mutex_ 仅防御重入/竞态下的状态位一致性，并非为
-    // 并发 Start/Stop 设计——thread_ 的赋值与 join 因此无需在锁内。
-    // Loop 线程从不在运行期触碰 mutex_（只读 stop_ 原子），故无锁序死锁。
-    void Start() {
-        if (cvm_controller_ == nullptr ||
-            !cvm::CvmController::StandbyMutualPairingEnabled()) {
-            return;  // 无 CVM 成员身份 / 开关 OFF：no-op（与现状等价）
-        }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (running_) {
-                return;
-            }
-            running_ = true;
-            stop_ = false;
-        }
-        // 线程创建失败（资源耗尽等）：复位 running_ 防状态失真——否则
-        // 后续 Start 静默 no-op、Stop 因 thread_ 非 joinable 跳过 join，
-        // running_ 永久卡 true。当前调用方对返回值不敏感（下个 serve
-        // 周期重试），故仅吞掉异常并告警。
-        try {
-            thread_ = std::thread(&RingStandbyRuntime::Loop, this);
-        } catch (const std::system_error& e) {
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                running_ = false;
-            }
-            LOG(WARNING) << "RingStandbyRuntime: thread creation failed: "
-                         << e.what() << " (ring following disabled this cycle)";
-        }
-    }
-
-    // 幂等；join 线程后统一停跟随（保证控制器调用串行）。
-    void Stop() {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!running_) {
-                return;
-            }
-            running_ = false;
-            stop_ = true;
-        }
+    ~RingStandbyRuntime() {
+        stop_.store(true);
+        cv_.notify_all();
         if (thread_.joinable()) {
             thread_.join();
         }
-        if (standby_controller_ && following_.load()) {
-            standby_controller_->StopStandby();
-            following_.store(false);
-            LOG(INFO) << "RingStandbyRuntime: stopped ring following on "
-                         "serve exit";
+    }
+
+    void Start() {
+        if (controller_ && !thread_.joinable()) {
+            thread_ = std::thread(&RingStandbyRuntime::Loop, this);
         }
     }
 
-    // 互备 1.4：注入 serve phase 的 wrapped service（物化编排经其安全
-    // API AdoptMaterializeFromDeadOwner 进入 MasterService）。单线程生命
-    // 周期契约同 Start/Stop：每 serve phase 在 Start 前注入新实例、Stop
-    // （已 join Loop 线程）后清空，Loop 线程运行期指针恒有效。
     void SetWrappedMasterService(WrappedMasterService* service) {
-        wrapped_service_ = service;
+        std::lock_guard<std::mutex> lock(service_mutex_);
+        service_ = service;
     }
 
    private:
-    // 源集合指纹（master_id@address，排序后逐元素比较）：排序消除 rank
-    // 扫描序影响；address 入指纹覆盖同身份换地址的动态重绑。
-    static std::vector<std::pair<std::string, std::string>> SignatureOf(
-        const MasterSources& sources) {
-        std::vector<std::pair<std::string, std::string>> sig;
-        sig.reserve(sources.size());
-        for (const auto& s : sources) {
-            sig.emplace_back(s.master_id, s.address);
-        }
-        std::sort(sig.begin(), sig.end());
-        return sig;
-    }
+    struct ReplicaState {
+        std::unique_ptr<PartitionOpLogReplica> replica;
+        std::chrono::steady_clock::time_point checkpoint_due;
+        uint64_t progress{0};
+        EtcdLeaseId progress_lease{0};
+        uint64_t reported_epoch{0};
+        uint64_t replica_epoch{0};
+        std::chrono::steady_clock::time_point restore_after;
+        std::chrono::steady_clock::time_point snapshot_after;
+        std::string completed_job;
+    };
 
-    static std::string JoinSignature(
-        const std::vector<std::pair<std::string, std::string>>& sig) {
-        std::string joined;
-        for (const auto& [id, addr] : sig) {
-            if (!joined.empty()) {
-                joined += ",";
-            }
-            joined += id + "@" + addr;
+    void InstallAdoption(const cvm::RingSlotAssign& assignment,
+                         ReplicaState& state) {
+        if (state.reported_epoch == assignment.epoch) {
+            return;
         }
-        return joined;
+        std::lock_guard<std::mutex> lock(service_mutex_);
+        if (!service_) {
+            return;
+        }
+        if (state.replica) {
+            std::vector<StandbyObjectEntry> objects;
+            state.replica->SnapshotObjects(objects);
+            const auto err = service_->MaterializeCvmRank(
+                assignment.rank, assignment.epoch, objects,
+                state.replica->VSegments());
+            if (err != ErrorCode::OK) {
+                return;
+            }
+        }
+        if (controller_->ReportRankReady(assignment.rank, assignment.epoch) ==
+            ErrorCode::OK) {
+            state.reported_epoch = assignment.epoch;
+        }
     }
 
     void Loop() {
-        std::vector<std::pair<std::string, std::string>> last_signature;
-        // 同步健康观测（1.3.4）：kRecovering 覆盖 FAILED/RECONNECTING/
-        // RECOVERING/SYNCING。连续 2 个 poll（10s）仍劣化才告警（排除
-        // 重绑后的正常追赶），再 60s 节流；仅 Loop 线程访问。
-        int unhealthy_streak = 0;
-        int64_t last_health_warn_ms = 0;
-        while (!stop_.load(std::memory_order_relaxed)) {
-            const auto duties = cvm_controller_->GetRingStandbySources();
-            MasterSources sources;
-            sources.reserve(duties.size());
-            for (const auto& duty : duties) {
-                sources.push_back(MasterSource{duty.master_id, duty.address});
+        std::shared_ptr<HaKvBackend> backend;
+        std::unique_ptr<SnapshotObjectStore> store;
+        if (config_.enable_oplog) {
+            auto open = CreateHaKvBackend(spec_);
+            if (!open) {
+                LOG(ERROR) << "Failed to open partition OpLog backend: "
+                           << toString(open.error());
+                return;
             }
-            const auto signature = SignatureOf(sources);
-            const bool changed = signature != last_signature;
-            const bool following = following_.load();
-            if (sources.empty()) {
-                if (following) {
-                    // 职责集空（重指派/晋升完成/降配）：停跟随。controller
-                    // 必已创建（following 为真）。
-                    standby_controller_->StopStandby();
-                    following_.store(false);
-                    LOG(INFO) << "RingStandbyRuntime: ring duty set empty, "
-                                 "stopped following";
+            backend = std::move(*open);
+            if (config_.enable_oplog_snapshot) {
+                try {
+                    store = SnapshotObjectStore::Create(
+                        ParseSnapshotObjectStoreType(
+                            config_.snapshot_object_store_type));
+                } catch (const std::exception& e) {
+                    LOG(ERROR)
+                        << "Cannot open partition snapshot store: " << e.what();
                 }
-                unhealthy_streak = 0;
-            } else {
-                // 懒创建：首个非空职责集到达才建控制器（etcd 连接等）。
-                if (!standby_controller_) {
-                    standby_controller_ =
-                        CreateStandbyController(spec_, config_);
+            }
+        }
+
+        std::map<uint32_t, ReplicaState> replicas;
+        const auto& cluster = config_.cluster_id;
+        const auto& self = config_.local_hostname;
+        while (!stop_.load()) {
+            const auto view = controller_->BuildRingSlotsView();
+            std::set<uint32_t> active;
+            std::vector<std::pair<cvm::RankSnapshotJob, std::string>> jobs;
+            if (store) {
+                (void)cvm::EtcdViewStore::LoadRankSnapshotJobs(cluster, jobs);
+            }
+            const auto now = std::chrono::steady_clock::now();
+            for (const auto& assignment : view.assigns()) {
+                if (stop_.load()) {
+                    break;
                 }
-                // 跟随期每 poll 调和 StartStandby（1.3.3 核验发现的缺陷
-                // 修复）：服务转入 FAILED/STOPPED 时同步回调会把控制器
-                // 内部 standby_running_ 静默置 false（本运行时的
-                // following_ 无从得知），职责集不变则永远不会再触发
-                // StartStandby → 跟随卡死（池模式有成员变动唤醒
-                // EnterStandbyMode 兜底，环运行时无此兜底）。每 poll
-                // 无条件调用：源未变且运行中 → 内部 UpdateSources 幂等
-                // no-op（零开销）；已停 → 走全量 Start 分支自愈。
-                const ErrorCode err =
-                    standby_controller_->StartStandby(sources);
-                if (err == ErrorCode::OK) {
-                    const bool started_transition = !following || changed;
-                    following_.store(true);
-                    if (started_transition) {
-                        LOG(INFO) << "RingStandbyRuntime: following "
-                                  << sources.size() << " ring source(s) ["
-                                  << JoinSignature(signature) << "]";
+                const auto rank = assignment.rank;
+                const bool owner = assignment.primary_id == self;
+                const bool standby =
+                    std::find(assignment.standby_ids.begin(),
+                              assignment.standby_ids.end(),
+                              self) != assignment.standby_ids.end();
+                if (!owner && !standby) {
+                    continue;
+                }
+                active.insert(rank);
+                auto [it, fresh] = replicas.try_emplace(rank);
+                auto& state = it->second;
+                if (fresh) {
+                    state.checkpoint_due =
+                        now + std::chrono::seconds(rank % 600);
+                }
+                const bool adopting =
+                    owner &&
+                    assignment.state ==
+                        static_cast<int32_t>(cvm::SlotState::kMigrating) &&
+                    assignment.migrating_to_id.empty();
+                if (backend) {
+                    if (state.replica && state.replica->history_lost() &&
+                        state.replica_epoch != assignment.epoch) {
+                        state.replica.reset();
+                        state.restore_after = {};
                     }
-                    // 健康检查（1.3.4）：GetStandbyRuntimeState 读控制器
-                    // 最后同步状态（锁保护，开销一次锁获取）。
-                    const MasterRuntimeState state =
-                        standby_controller_->GetStandbyRuntimeState();
-                    if (state == MasterRuntimeState::kRecovering) {
-                        ++unhealthy_streak;
-                        const int64_t now_ms =
-                            std::chrono::duration_cast<
-                                std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now()
-                                    .time_since_epoch())
-                                .count();
-                        if (unhealthy_streak >= 2 &&
-                            now_ms - last_health_warn_ms >= 60000) {
-                            last_health_warn_ms = now_ms;
-                            LOG(WARNING)
-                                << "RingStandbyRuntime: sync "
-                                   "degraded (state="
-                                << static_cast<int>(state)
-                                << ", sources=" << JoinSignature(signature)
-                                << ")";
+                    if (!state.replica && now < state.restore_after) {
+                        continue;
+                    }
+                    if (!state.replica) {
+                        auto replica = std::make_unique<PartitionOpLogReplica>(
+                            cluster, rank, *backend, store.get());
+                        const auto err = replica->Restore(self);
+                        if (err != ErrorCode::OK) {
+                            if (adopting && replica->history_lost()) {
+                                (void)controller_->ReportRankReady(
+                                    rank, assignment.epoch, true);
+                            }
+                            state.restore_after = now + std::chrono::seconds(5);
+                            continue;
                         }
-                    } else {
-                        unhealthy_streak = 0;
+                        state.replica_epoch = assignment.epoch;
+                        state.replica = std::move(replica);
                     }
-                } else {
-                    // 失败按周期静默重试；60s 节流一条 WARNING。
-                    unhealthy_streak = 0;
-                    const int64_t now_ms =
-                        std::chrono::duration_cast<std::chrono::milliseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch())
-                            .count();
-                    if (now_ms - last_warn_ms_ >= 60000) {
-                        last_warn_ms_ = now_ms;
-                        LOG(WARNING)
-                            << "RingStandbyRuntime: StartStandby "
-                               "failed, err="
-                            << toString(err) << " (retrying each poll)";
+                    const auto err = state.replica->Poll();
+                    if (err != ErrorCode::OK) {
+                        if (adopting && state.replica->history_lost()) {
+                            (void)controller_->ReportRankReady(
+                                rank, assignment.epoch, true);
+                        }
+                        state.replica.reset();
+                        state.restore_after = now + std::chrono::seconds(5);
+                        continue;
+                    }
+                    if (!state.replica->caught_up()) {
+                        continue;
+                    }
+                    const auto lease = controller_->GetLeaseId();
+                    const auto cursor = state.replica->cursor();
+                    if (standby && !controller_->IsSelfFenced() &&
+                        (state.progress != cursor.batch_id ||
+                         state.progress_lease != lease)) {
+                        const auto key =
+                            cvm::RankStandbyProgressKey(cluster, rank, self);
+                        const auto value = std::to_string(cursor.batch_id);
+                        if (EtcdHelper::PutWithLease(key.data(), key.size(),
+                                                     value.data(), value.size(),
+                                                     lease) == ErrorCode::OK) {
+                            state.progress = cursor.batch_id;
+                            state.progress_lease = lease;
+                        }
+                    }
+                    if (owner && now >= state.checkpoint_due) {
+                        state.checkpoint_due = now + std::chrono::minutes(10);
+                        if (state.replica->SaveCheckpoint(self) !=
+                            ErrorCode::OK) {
+                            LOG(WARNING)
+                                << "Partition checkpoint failed rank=" << rank;
+                        }
+                    }
+                    const auto job = std::find_if(
+                        jobs.begin(), jobs.end(), [&](const auto& row) {
+                            return row.first.rank == rank &&
+                                   row.first.executor_id == self &&
+                                   row.first.owner_epoch == assignment.epoch;
+                        });
+                    if (job != jobs.end() &&
+                        job->second != state.completed_job &&
+                        now >= state.snapshot_after &&
+                        !controller_->IsSelfFenced()) {
+                        state.snapshot_after = now + std::chrono::seconds(5);
+                        if (state.replica->PublishSnapshot(
+                                assignment, self, job->first, job->second,
+                                config_.snapshot_chunk_object_count) ==
+                            ErrorCode::OK) {
+                            state.completed_job = job->second;
+                        }
                     }
                 }
+                if (adopting) {
+                    InstallAdoption(assignment, state);
+                }
             }
-            last_signature = signature;
-            // 互备 1.4：领养编排（staging 检测 → 物化 → 收尾），稳态零动作。
-            OrchestrateRingAdoptions();
-            // 5s 低频拉取；100ms 粒度可中断睡眠保证降级时及时退出。
-            for (int i = 0; i < 50 && !stop_.load(std::memory_order_relaxed);
-                 ++i) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            }
+            std::erase_if(replicas, [&](const auto& item) {
+                return !active.count(item.first);
+            });
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait_for(lock, std::chrono::milliseconds(500),
+                         [&] { return stop_.load(); });
         }
     }
 
-    // 互备 1.4：环互备领养编排（staging-first ②③）。检测 ring-adopt
-    // staging rank（FindStagedRingAdoptions，签名 = primary=本机且
-    // kMigrating 且 migrating_to 为空，与 reshard 阶段 1 签名不相交）
-    // → 物化（WrappedMasterService::AdoptMaterializeFromDeadOwner：重放
-    // 死 primary 的 OpLog 流，P4 owned-slot 过滤只落本机 slot，已定局
-    // 幂等短路）→ CAS kMigrating→kStable 收尾（FinalizeRingAdoption），
-    // 写屏障解除后领养 slot 随下轮心跳 ImportSlotMetadata→MarkSlotsReady
-    // 自然就绪。三态决策（详见 AdoptMaterializeFromDeadOwner 契约）：
-    //   OK                → 收尾（INFO 一条）；
-    //   INCOMPLETE（预算耗尽，瞬态）→ 保持屏障下轮重试（60s 节流告警）；
-    //   其余 FATAL/UNAVAILABLE（越窗 / prefix 缺失 / OpLog 未启用）→
-    //     按既有冷接管回退语义（判空、客户端冷重建）收尾 + WARNING。
-    // dead_primary_id 为空（领养者在 staging→收尾窗口内重启，进程内源
-    // 记录丢失）：保持写屏障 fail-safe（宁可冻结，不可空元数据 serve），
-    // 60s 节流 ERROR 供人工处置（admin reshard 重建 / 手工 CAS）。
-    void OrchestrateRingAdoptions() {
-        if (cvm_controller_ == nullptr) {
-            return;
-        }
-        const auto staged = cvm_controller_->FindStagedRingAdoptions();
-        if (staged.empty()) {
-            return;  // 稳态：零动作（视图快照为锁内拷贝，无 etcd 读）
-        }
-        const int64_t now_ms =
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        for (const auto& adoption : staged) {
-            if (adoption.dead_primary_id.empty()) {
-                if (now_ms - last_adoption_warn_ms_ >= 60000) {
-                    last_adoption_warn_ms_ = now_ms;
-                    LOG(ERROR) << "RingStandbyRuntime: staged ring adoption "
-                                  "has no recorded dead primary (adopter "
-                                  "restarted in staging window?): rank="
-                               << adoption.rank
-                               << ", writes fenced until manual resolution";
-                }
-                continue;
-            }
-            if (wrapped_service_ == nullptr) {
-                continue;  // 非 serve 窗口（防御；Loop 生命周期与 serve
-                           // phase 同步，正常不可达）
-            }
-            bool stream_present = false;
-            const ErrorCode err =
-                wrapped_service_->AdoptMaterializeFromDeadOwner(
-                    adoption.dead_primary_id, stream_present);
-            if (err == ErrorCode::INCOMPLETE_OPLOG_CATCH_UP) {
-                // 瞬态（30s 重放预算耗尽，etcd 抖动）：保持屏障下轮重试。
-                if (now_ms - last_adoption_warn_ms_ >= 60000) {
-                    last_adoption_warn_ms_ = now_ms;
-                    LOG(WARNING) << "RingStandbyRuntime: adoption replay "
-                                    "budget exhausted (retrying): rank="
-                                 << adoption.rank
-                                 << ", source=" << adoption.dead_primary_id;
-                }
-                continue;
-            }
-            if (err != ErrorCode::OK) {
-                LOG(WARNING)
-                    << "RingStandbyRuntime: adoption replay "
-                       "unrecoverable, finalizing with cold-rebuild "
-                       "fallback: rank="
-                    << adoption.rank << ", source=" << adoption.dead_primary_id
-                    << ", err=" << toString(err);
-            }
-            const ErrorCode fin = cvm_controller_->FinalizeRingAdoption(
-                adoption.rank, adoption.epoch, adoption.dead_primary_id);
-            if (fin == ErrorCode::OK) {
-                LOG(INFO) << "RingStandbyRuntime: ring adoption complete: "
-                             "rank="
-                          << adoption.rank
-                          << ", dead_primary=" << adoption.dead_primary_id
-                          << ", stream_present="
-                          << (stream_present ? "true" : "false");
-            } else if (fin != ErrorCode::STALE_ROUTE) {
-                // STALE = 并发推进（他方收尾 / 管理员操作），下轮检测自然
-                // 离开 staging 集，静默；其余失败保持屏障下轮重试（物化
-                // 已定局，重试仅重走幂等短路 + CAS）。
-                LOG(WARNING) << "RingStandbyRuntime: adoption finalize "
-                                "failed (retrying): rank="
-                             << adoption.rank << ", err=" << toString(fin);
-            }
-        }
-    }
-
-    // supervisor 局部变量的引用/裸指针：声明序保证先于本对象析构。
     const HABackendSpec& spec_;
     const MasterServiceSupervisorConfig& config_;
-    cvm::CvmController* cvm_controller_;
-    // serve phase 注入（SetWrappedMasterService）：物化编排入口，Loop
-    // 线程只读。生命周期见 setter 注释。
-    WrappedMasterService* wrapped_service_ = nullptr;
-    // 懒创建的独立控制器实例（与待命池 standby_controller 无共享）。
-    std::unique_ptr<StandbyController> standby_controller_;
-    std::thread thread_;
-    std::mutex mutex_;  // 仅保护 Start/Stop 生命周期边界
-    std::atomic<bool> running_{false};
+    cvm::CvmController* controller_;
     std::atomic<bool> stop_{false};
-    std::atomic<bool> following_{false};
-    int64_t last_warn_ms_ = 0;           // 仅 Loop 线程访问
-    int64_t last_adoption_warn_ms_ = 0;  // 仅 Loop 线程访问（1.4 领养告警节流）
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::thread thread_;
+    std::mutex service_mutex_;
+    WrappedMasterService* service_{nullptr};
 };
 
 int RunSupervisorLoop(const HABackendSpec& spec,
@@ -1023,20 +904,19 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                           // the controller's Stop() joins the membership
                           // thread, guaranteeing no OnRoleChanged callback is
                           // in flight when the coordinator is torn down.
-                          CvmMembershipCoordinator cvm_membership_coordinator(
-                              config.cluster_id, config.local_hostname);
+                          CvmMembershipCoordinator cvm_membership_coordinator;
                           std::unique_ptr<cvm::CvmController> cvm_controller;
-                          // etcd HA with a cluster id and hostname runs CVM
-                          // for every submaster count, matching
-                          // MasterService's cvm_enabled check and the
-                          // per-master OpLog streams ha::OpLogSourceId
-                          // selects. CVM has no producer view fencing
-                          // (MR-1113-03/04), so single-submaster etcd HA is
-                          // not production-ready either.
                           const bool cvm_required =
-                              spec.type == HABackendType::ETCD &&
-                              !config.local_hostname.empty() &&
-                              !config.cluster_id.empty();
+                              config.ha_mode == "submaster";
+                          if (cvm_required &&
+                              (spec.type != HABackendType::ETCD ||
+                               config.local_hostname.empty() ||
+                               config.cluster_id.empty() ||
+                               config.submaster_count == 0)) {
+                              LOG(ERROR)
+                                  << "Invalid submaster HA configuration";
+                              return -1;
+                          }
                           if (cvm_required) {
                               ErrorCode connect_err =
                                   EtcdHelper::ConnectToEtcdStoreClient(
@@ -1059,6 +939,19 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   cc_config.http_host = config.cvm_http_host;
                                   cc_config.submaster_count =
                                       config.submaster_count;
+                                  cc_config.expected_submaster_count =
+                                      config.expected_submaster_count;
+                                  cc_config.enable_snapshots =
+                                      config.enable_oplog &&
+                                      config.enable_oplog_snapshot;
+                                  cc_config.allow_static_writes =
+                                      config.enable_oplog;
+                                  cc_config.enable_partition_oplog =
+                                      config.enable_oplog;
+                                  cc_config.standby_copies =
+                                      config.submaster_standby_copies;
+                                  cc_config.snapshot_interval_seconds =
+                                      config.snapshot_interval_seconds;
                                   cvm_controller =
                                       std::make_unique<cvm::CvmController>(
                                           std::move(cc_config));
@@ -1071,8 +964,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           << cc_err;
                                       cvm_controller.reset();
                                   } else {
-                                      cvm_membership_coordinator.SetLeaseId(
-                                          cvm_controller->GetLeaseId());
                                       LOG(INFO)
                                           << "Started supervisor-owned "
                                              "CvmController: master_id="
@@ -1090,8 +981,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                           // 内跟随被指派 rank 的流。声明序在 cvm_controller
                           // 之后 → 析构先于它（裸指针 安全）；开关 OFF / 无 CVM
                           // 时 Start/Stop 均为 no-op。
-                          if ((cvm_required || config.submaster_count > 1) &&
-                              !cvm_controller) {
+                          if (cvm_required && !cvm_controller) {
                               LOG(ERROR) << "CVM mode requires a running CVM "
                                             "controller; refusing single-leader "
                                             "fallback";
@@ -1158,6 +1048,7 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                           } standby_coverage_guard{admin_server,
                                                    coverage_state};
 
+                          ring_standby_runtime.Start();
                           EnterStandbyMode(admin_server, *standby_controller,
                                            accept_standby_runtime_updates,
                                            std::nullopt, cvm_controller);
@@ -1193,37 +1084,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                       continue;
                                   }
 
-                                  // ── Upgrade sequence (kStandby →
-                                  // kPrimary) ── first primary（无上游）无需
-                                  // final catch-up；有上游 primary 时才从
-                                  // standby 导出回放数据。
-                                  // PromoteStandbyAndExport 内部完成 final
-                                  // catch-up + 导出 PromotionContext，新
-                                  // primary 从它恢复。
                                   accept_standby_runtime_updates.store(
                                       false, std::memory_order_release);
-                                  const bool has_upstream =
-                                      !cvm_controller->GetPrimaryAddress()
-                                           .empty();
-                                  PromotionContext promotion_ctx{};
-                                  if (has_upstream) {
-                                      auto ctx = standby_controller
-                                          ->PromoteStandbyAndExport();
-                                      if (!ctx) {
-                                          EnterStandbyMode(
-                                              admin_server,
-                                              *standby_controller,
-                                              accept_standby_runtime_updates,
-                                              std::nullopt, cvm_controller);
-                                          if (HandleSupervisorError(
-                                                  "promote standby for serve",
-                                                  ctx.error(), spec.type)) {
-                                              return -1;
-                                          }
-                                          continue;
-                                      }
-                                      promotion_ctx = std::move(*ctx);
-                                  }
 
                                   LOG(INFO) << "Starting serve phase (CVM "
                                                "role=kPrimary)...";
@@ -1318,86 +1180,26 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                           ->SetVSegmentAutoPlanPolicy(policy);
                                   }
 
-                                  // Restore the complete handoff before making
-                                  // the service available. The batch handoff
-                                  // owns its metadata in metadata_store rather
-                                  // than in the legacy object vector.
-                                  if (has_upstream) {
-                                      // As on the single-master path, never
-                                      // serve after dropping object storage
-                                      // obligations this promotion cannot
-                                      // resume: a CVM promotion with such
-                                      // state fails instead.
-                                      auto restore_result =
-                                          promotion_ctx.HasObjectReplicaState()
-                                              ? tl::expected<void, ErrorCode>(
-                                                    tl::unexpected(
-                                                        ErrorCode::NOT_SUPPORTED))
-                                          : promotion_ctx.metadata_store
-                                              ? wrapped_master_service
-                                                    ->RestoreFromBatchOpLogPromotion(
-                                                        *promotion_ctx.metadata_store,
-                                                        promotion_ctx.applied_cursor,
-                                                        promotion_ctx.segments,
-                                                        promotion_ctx.max_replica_id,
-                                                        static_cast<size_t>(config.snapshot_chunk_object_count),
-                                                        promotion_ctx.vsegment_partitions)
-                                              : wrapped_master_service
-                                                    ->RestoreFromStandby(
-                                                        promotion_ctx.objects,
-                                                        promotion_ctx.applied_seq_id,
-                                                        promotion_ctx.segments,
-                                                        promotion_ctx.weight_metadata,
-                                                        promotion_ctx.vsegment_partitions);
-                                      if (!restore_result) {
-                                          LOG(ERROR) << "CVM promotion restore failed: "
-                                                     << toString(restore_result.error());
-                                          return -1;
-                                      }
-                                  } else {
-                                      // 缺陷3修复（同身份重启失忆自愈）：无上游
-                                      // PromotionContext
-                                      // （首启 primary 或重启后 rank
-                                      // 仍指向本机的快重启场景）时，
-                                      // 从本机 OpLog 流自恢复——否则空内存 serve
-                                      // 会导致该 master 全部 owned slots
-                                      // 的对象元数据静默丢失（etcd 视图正常、
-                                      // 路由无变化，客户端连 STALE_ROUTE
-                                      // 重试都不会触发）。 本 else 分支是 serve
-                                      // 前的一次性路径（RegisterRpcService
-                                      // 之前，每进程至多触发一次；进程内幂等由
-                                      // callee 的
-                                      // oplog_replay_finalized_sources_
-                                      // 定局登记兜底）。 返回 false
-                                      // 覆盖两种情形：真·新集群空流（正常空态）与
-                                      // 重放失败（瞬态已有界重试、耗尽后 ERROR
-                                      // 告警，均在 callee
-                                      // 内完成，此处无需重复打点）。
-                                      const auto self_recovered =
+                                  const auto self_recovered =
+                                      wrapped_master_service
+                                          ->TrySelfRecoverFromOpLog();
+                                  if (!self_recovered) {
+                                      LOG(ERROR)
+                                          << "Self OpLog recovery failed: "
+                                          << toString(self_recovered.error());
+                                      return -1;
+                                  }
+                                  if (!*self_recovered) {
+                                      auto empty_restore =
                                           wrapped_master_service
-                                              ->TrySelfRecoverFromOpLog();
-                                      if (!self_recovered) {
-                                          LOG(ERROR) << "Self OpLog recovery failed; "
-                                                        "refusing to serve: "
-                                                     << toString(self_recovered.error());
+                                              ->RestoreFromStandby({}, 0, {});
+                                      if (!empty_restore) {
+                                          LOG(ERROR)
+                                              << "Empty startup restore "
+                                                 "failed: "
+                                              << toString(
+                                                     empty_restore.error());
                                           return -1;
-                                      }
-                                      if (*self_recovered) {
-                                          LOG(INFO) << "Supervisor: self OpLog "
-                                                       "recovery restored "
-                                                       "state before serve";
-                                      } else {
-                                          // A genuinely empty first start must
-                                          // still pass through the restore
-                                          // lifecycle before activation.
-                                          auto empty_restore =
-                                              wrapped_master_service
-                                                  ->RestoreFromStandby({}, 0, {});
-                                          if (!empty_restore) {
-                                              LOG(ERROR) << "Empty startup restore failed: "
-                                                         << toString(empty_restore.error());
-                                              return -1;
-                                          }
                                       }
                                   }
 
@@ -1411,7 +1213,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   std::unique_ptr<RpcWorkerPool> worker_pool;
                                   auto stop_serve_resources = [&]() {
                                       worker_pool.reset();
-                                      ring_standby_runtime.Stop();
                                       ring_standby_runtime
                                           .SetWrappedMasterService(nullptr);
                                       metrics_reporter.Stop();
@@ -2399,7 +2200,12 @@ int MasterServiceSupervisor::Start() {
 
     std::unique_ptr<StandbyController> standby_controller;
     try {
-        standby_controller = CreateStandbyController(*spec, config_);
+        auto standby_config = config_;
+        if (config_.ha_mode == "submaster") {
+            standby_config.enable_oplog = false;
+            standby_config.enable_oplog_snapshot = false;
+        }
+        standby_controller = CreateStandbyController(*spec, standby_config);
     } catch (const std::exception& error) {
         LOG(ERROR) << "Standby dependency initialization failed: "
                    << error.what();

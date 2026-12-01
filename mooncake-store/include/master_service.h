@@ -97,6 +97,7 @@ class MasterSnapshotCodecTest;  // test fixture, needs private state access
 // Forward declarations
 class AllocationStrategy;
 class HaKvBackend;
+class SnapshotObjectStore;
 class HttpMetadataServer;
 class OpLogBatchStorage;
 class OrderedOpLogWriter;
@@ -236,7 +237,13 @@ class MasterService {
     // Inter-master handshake data: stable identity, supervisor-granted lease
     // and current owned-slot count (read path / forwarding diagnostics).
     const std::string& master_id() const { return master_id_; }
-    EtcdLeaseId cvm_lease_id() const { return cvm_lease_id_; }
+    EtcdLeaseId cvm_lease_id() const {
+        return cvm_controller_ ? cvm_controller_->GetLeaseId() : cvm_lease_id_;
+    }
+    const std::string& cluster_id() const { return cluster_id_; }
+    bool IsCvmEtcdUnavailable() const {
+        return cvm_controller_ && cvm_controller_->IsEtcdUnavailable();
+    }
     uint32_t GetOwnedSlotCount() const;
 
     // vsegment/psegment 术语的单行状态摘要（enabled/generation/profiles/
@@ -1356,6 +1363,10 @@ class MasterService {
     //                OpLog 未启用（UNAVAILABLE_IN_CURRENT_STATUS）：
     //                按既有冷接管回退语义（判空、客户端冷重建）可收尾，
     //                调用方须告警。stream_present 仅诊断（false=流不存在）。
+    ErrorCode MaterializeCvmRank(
+        uint32_t rank, uint64_t epoch,
+        const std::vector<StandbyObjectEntry>& objects,
+        const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments);
     ErrorCode AdoptMaterializeFromDeadOwner(const std::string& source_id,
                                             bool& stream_present);
     ///@}
@@ -2521,6 +2532,7 @@ class MasterService {
     std::atomic<uint64_t> tier_down_skipped_paved_{0};
 
     const std::string ha_backend_type_;
+    const bool submaster_ha_;
     const std::string ha_backend_connstring_;
 
     const bool enable_oplog_;
@@ -2621,6 +2633,7 @@ class MasterService {
     // PlanAndPublishDiscoveredQuota 在发布前读取并等待静默——对全部触发
     // 方统一生效。
     void NoteVSegmentMountActivity();
+    std::atomic<int64_t> last_mount_activity_ms_{0};
     vsegment::VSegmentUserPolicy
         vsegment_auto_plan_policy_{};              // member_count==0 ⇒ 关闭
     mutable std::mutex vsegment_auto_plan_mutex_;  // 叶子锁：仅保护下方状态
@@ -2810,7 +2823,8 @@ class MasterService {
         uint16_t slot, bool require_not_owned = true);
     tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
     BuildSlotMetadataExportBatch(uint16_t first_slot, uint16_t last_slot,
-                                 bool require_not_owned);
+                                 bool require_not_owned,
+                                 std::string_view migration_target = {});
     // ack 后删除本地 `slot` 的元数据（与 Export 侧擦除对称的释放）。
     ErrorCode DropSlotMetadataLocal(uint16_t slot);
     // 段级批量版 DropSlotMetadataLocal（§16.16.5，P4 reshard ack 后的源侧
@@ -3238,6 +3252,23 @@ class MasterService {
     std::string SerializeMetadataForOpLogFromReplicaDescriptors(
         const ObjectMetadata& metadata,
         const std::vector<Replica::Descriptor>& replicas) const;
+    struct PartitionOpLogPending {
+        uint64_t local_batch_id{0};
+        uint64_t owner_epoch{0};
+        bool prefix_valid{false};
+        DurablePrefix prefix;
+        DurablePrefix next_prefix;
+        std::string previous_value;
+        std::string batch_key;
+        std::string batch_value;
+    };
+    // Owned by the ordered writer thread while the service is active.
+    std::map<uint32_t, PartitionOpLogPending> partition_oplog_pending_;
+    std::map<uint32_t, uint64_t> materialized_cvm_epochs_;
+    std::unique_ptr<SnapshotObjectStore> partition_snapshot_store_;
+    ErrorCode PreparePartitionOpLogEntry(OpLogEntry& entry);
+    ErrorCode WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
+                                       HaKvBackend& backend);
     ErrorCode InitializeBatchOpLogWriter(std::shared_ptr<HaKvBackend> backend,
                                          bool require_fenced_writer);
     ErrorCode RefreshVSegmentOwnership(

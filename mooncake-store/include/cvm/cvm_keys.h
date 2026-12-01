@@ -162,6 +162,14 @@ inline bool ParseRankFromRingSlotKey(std::string_view key,
     return true;
 }
 
+inline std::string RouteTableKey(const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "route_table";
+}
+
+inline std::string RebalanceControlKey(const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "rebalance_control";
+}
+
 // ---- reshard 意图键（§16.19.1，P4）----
 
 // "/cvm/<namespace>/reshard_intent/"
@@ -171,6 +179,39 @@ inline std::string ReshardIntentPrefix(
 }
 
 // "/cvm/<namespace>/reshard_intent/<rank>"（零填充规则同 RingSlotAssignKey）
+inline std::string RankOpLogFenceKey(const std::string& cluster_namespace,
+                                     uint32_t rank) {
+    return CvmNamespaceRoot(cluster_namespace) + "oplog_fence/" +
+           std::to_string(rank);
+}
+
+inline std::string RankOpLogFenceValue(std::string_view owner_id,
+                                       uint64_t epoch) {
+    return std::string(owner_id) + "|" + std::to_string(epoch);
+}
+
+inline std::string RankStandbyProgressKey(const std::string& cluster_namespace,
+                                          uint32_t rank,
+                                          const std::string& master_id) {
+    return CvmNamespaceRoot(cluster_namespace) + "standby_progress/" +
+           std::to_string(rank) + "/" + master_id;
+}
+
+inline std::string RankSnapshotJobPrefix(const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "snapshot_jobs/";
+}
+
+inline std::string RankSnapshotJobKey(const std::string& cluster_namespace,
+                                      uint32_t rank) {
+    return RankSnapshotJobPrefix(cluster_namespace) + std::to_string(rank);
+}
+
+inline std::string RankReadyKey(const std::string& cluster_namespace,
+                                uint32_t rank) {
+    return CvmNamespaceRoot(cluster_namespace) + "rank_ready/" +
+           std::to_string(rank);
+}
+
 inline std::string ReshardIntentKey(const std::string& cluster_namespace,
                                      uint32_t rank) {
     char buf[16];

@@ -30,6 +30,7 @@
 #include "types.h"
 #include "common/scoped_vlog_timer.h"
 #include "etcd_helper.h"
+#include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
 #include "cvm/slot_hash.h"
 #include "partition/kv_hash_map.h"
@@ -868,6 +869,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
         pt_rpc.emplace(rpc_stat_key, SpDiag::PerfLevel::MODULE);
         pt_rpc->Start();
     }
+    const auto route_revision = RouteRevision();
     auto result = invoke_rpc<ServiceMethod, ReturnType>(args...);
     if (pt_rpc) {
         pt_rpc->End(result ? 0 : -1);
@@ -911,7 +913,8 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
                                    SpDiag::PerfLevel::KEY_MODULE);
         pt_retry.Start();
         const auto t_refresh = std::chrono::steady_clock::now();
-        const bool refresh_ok = RefreshSubmasterRouting() == ErrorCode::OK;
+        const bool refresh_ok =
+            RefreshSubmasterRouting(route_revision) == ErrorCode::OK;
         if (timing) {
             timing->route_refresh_us =
                 std::chrono::duration_cast<std::chrono::microseconds>(
@@ -955,7 +958,7 @@ tl::expected<ReturnType, ErrorCode> MasterClient::InvokeRoutedWithSlotRetry(
             if (timing) {
                 ++timing->backoff_count;
             }
-            if (!attempt || attempt.error() != ErrorCode::SLOT_MIGRATING) {
+            if (attempt || attempt.error() != ErrorCode::SLOT_MIGRATING) {
                 if (timing) {
                     timing->backoff_us =
                         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1055,7 +1058,7 @@ void MasterClient::RetryBatchOnStaleRoute(
     SpDiag::PerfPoint pt_retry(PerfKey::CVM_ROUTE_STALE_RETRY,
                                SpDiag::PerfLevel::KEY_MODULE);
     pt_retry.Start();
-    if (RefreshSubmasterRouting() != ErrorCode::OK) {
+    if (RefreshSubmasterRouting(RouteRevision()) != ErrorCode::OK) {
         // 刷新失败（etcd 瞬态）：保持首轮错误；后台 5s 路由刷新线程兜底。
         pt_retry.End(-1);
         return;
@@ -1241,31 +1244,110 @@ ErrorCode MasterClient::LoadRoutingFromEtcd(
         return err;
     }
 
-    err = partition_router_.LoadFromEtcdSnapshot(cluster_namespace);
-    if (err != ErrorCode::OK) {
-        LOG(WARNING) << "Failed to load partition routing snapshot from etcd "
-                     << "(namespace=" << cluster_namespace << "): " << err;
-        return err;
-    }
     {
         std::lock_guard<std::mutex> lock(routing_config_mutex_);
-        routing_cluster_namespace_ = cluster_namespace;
+        if (routing_cluster_namespace_ != cluster_namespace) {
+            partition_router_.Clear();
+            route_revision_ = 0;
+            routing_cluster_namespace_ = cluster_namespace;
+        }
     }
-    LOG(INFO) << "Loaded partition routing from etcd: namespace="
-              << cluster_namespace << " entries=" << partition_router_.Size();
-    return ErrorCode::OK;
+    EtcdRevisionId read_revision = 0;
+    return ReloadRouteTable(true, read_revision);
 }
 
-ErrorCode MasterClient::RefreshSubmasterRouting() {
-    std::string cluster_namespace;
-    {
-        std::lock_guard<std::mutex> lock(routing_config_mutex_);
-        cluster_namespace = routing_cluster_namespace_;
+std::string MasterClient::RoutingNamespace() const {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    return routing_cluster_namespace_;
+}
+
+EtcdRevisionId MasterClient::RouteRevision() const {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    return route_revision_;
+}
+
+ErrorCode MasterClient::ApplyRouteTable(std::string_view value,
+                                        EtcdRevisionId revision) {
+    std::lock_guard<std::mutex> lock(routing_config_mutex_);
+    if (revision <= route_revision_) {
+        return ErrorCode::OK;
     }
-    if (cluster_namespace.empty()) {
+    cvm::RouteTable table;
+    const auto err =
+        cvm::EtcdViewStore::DeserializeRouteTable(std::string(value), table);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    const auto install = partition_router_.LoadRouteTable(table);
+    if (install == ErrorCode::OK) {
+        route_revision_ = revision;
+        routing_changed_.notify_all();
+    }
+    return install;
+}
+
+ErrorCode MasterClient::ReloadRouteTable(bool serializable,
+                                         EtcdRevisionId& read_revision) {
+    const auto ns = RoutingNamespace();
+    if (ns.empty()) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    return partition_router_.LoadFromEtcdSnapshot(cluster_namespace);
+    struct RouteRead {
+        std::mutex mutex;
+        std::chrono::steady_clock::time_point next_read;
+        EtcdRevisionId mod_revision{0};
+        EtcdRevisionId read_revision{0};
+        ErrorCode error{ErrorCode::ETCD_OPERATION_ERROR};
+        std::string value;
+    };
+    static std::mutex reads_mutex;
+    static std::map<std::string, std::shared_ptr<RouteRead>> reads;
+    std::shared_ptr<RouteRead> read;
+    {
+        std::lock_guard<std::mutex> lock(reads_mutex);
+        auto& entry = reads[ns];
+        if (!entry) {
+            entry = std::make_shared<RouteRead>();
+        }
+        read = entry;
+    }
+    std::lock_guard<std::mutex> lock(read->mutex);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= read->next_read) {
+        read->next_read = now + std::chrono::seconds(10);
+        read->error = EtcdHelper::GetRevisioned(
+            cvm::RouteTableKey(ns), serializable, read->value,
+            read->mod_revision, read->read_revision);
+    }
+    read_revision = read->read_revision;
+    if (read->error == ErrorCode::OK) {
+        return ApplyRouteTable(read->value, read->mod_revision);
+    }
+    if (read->error == ErrorCode::ETCD_KEY_NOT_EXIST && RouteRevision() == 0) {
+        std::lock_guard<std::mutex> config_lock(routing_config_mutex_);
+        if (route_revision_ == 0 && partition_router_.Size() == 0) {
+            // Compatibility with clusters that predate route_table.
+            return partition_router_.LoadFromEtcdSnapshot(ns);
+        }
+        return ErrorCode::OK;
+    }
+    return read->error;
+}
+
+ErrorCode MasterClient::RefreshSubmasterRouting(EtcdRevisionId previous) {
+    {
+        std::unique_lock<std::mutex> lock(routing_config_mutex_);
+        if (routing_cluster_namespace_.empty()) {
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        if (routing_changed_.wait_for(
+                lock, std::chrono::milliseconds(200),
+                [&] { return route_revision_ > previous; })) {
+            return ErrorCode::OK;
+        }
+    }
+    EtcdRevisionId read_revision = 0;
+    return ReloadRouteTable(false, read_revision);
 }
 
 std::optional<std::string> MasterClient::ResolveSubmaster(

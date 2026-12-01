@@ -1,4 +1,6 @@
 #include "cvm/etcd_view_store.h"
+#include "cvm/ha_policy.h"
+#include "ha/oplog/oplog_batch_types.h"
 
 #include <sstream>
 #include <utility>
@@ -350,7 +352,8 @@ ErrorCode EtcdViewStore::LoadAllMountEntries(
 
 ErrorCode EtcdViewStore::RegisterMaster(const std::string& cluster_namespace,
                                         const MasterRegistration& reg,
-                                        EtcdLeaseId lease_id) {
+                                        EtcdLeaseId lease_id,
+                                        EtcdRevisionId* registration_revision) {
     const std::string key =
         MasterRegistrationKey(cluster_namespace, reg.master_id);
     std::string value;
@@ -358,40 +361,45 @@ ErrorCode EtcdViewStore::RegisterMaster(const std::string& cluster_namespace,
     if (err != ErrorCode::OK) {
         return err;
     }
-    return EtcdHelper::PutWithLease(key.data(), key.size(), value.data(),
-                                    value.size(), lease_id);
+    EtcdRevisionId revision = 0;
+    err = EtcdHelper::CreateWithLease(key.data(), key.size(), value.data(),
+                                      value.size(), lease_id, revision);
+    if (err == ErrorCode::OK && registration_revision) {
+        *registration_revision = revision;
+    }
+    return err;
 }
 
-ErrorCode EtcdViewStore::UpdateMasterRole(const std::string& cluster_namespace,
-                                          const std::string& master_id,
-                                          MasterRole role,
-                                          EtcdLeaseId lease_id) {
-    const std::string key = MasterRegistrationKey(cluster_namespace, master_id);
-
+ErrorCode EtcdViewStore::UpdateMasterRole(
+    const std::string& cluster_namespace, const std::string& master_id,
+    MasterRole role, EtcdRevisionId registration_revision) {
+    const auto key = MasterRegistrationKey(cluster_namespace, master_id);
     MasterRegistration reg;
     ViewVersionId version = 0;
     std::string existing;
-    ErrorCode err =
-        EtcdHelper::Get(key.data(), key.size(), existing, version);
-    if (err == ErrorCode::OK) {
-        err = DeserializeMasterRegistration(existing, reg);
-        if (err != ErrorCode::OK) {
-            return err;
-        }
+    auto err = EtcdHelper::Get(key.data(), key.size(), existing, version);
+    if (err != ErrorCode::OK) {
+        return err;
     }
-    // On read failure (e.g. key missing) fall back to a minimal registration;
-    // the caller only flips role on a previously-registered master, so this
-    // path is defensive and preserves liveness via the lease.
-    reg.master_id = master_id;
+    if (version != registration_revision) {
+        return ErrorCode::STALE_ROUTE;
+    }
+    err = DeserializeMasterRegistration(existing, reg);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
     reg.role = static_cast<int32_t>(role);
-
     std::string value;
     err = SerializeMasterRegistration(reg, value);
     if (err != ErrorCode::OK) {
         return err;
     }
-    return EtcdHelper::PutWithLease(key.data(), key.size(), value.data(),
-                                    value.size(), lease_id);
+    return EtcdHelper::TxnCompareAndPut(
+        {{key,
+          EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+          {},
+          registration_revision}},
+        {{key, value, true}});
 }
 
 ErrorCode EtcdViewStore::LoadAllMasters(
@@ -428,14 +436,33 @@ ErrorCode EtcdViewStore::LoadAllMasters(
 }
 
 ErrorCode EtcdViewStore::SaveClusterMeta(const std::string& cluster_namespace,
-                                         const RingMeta& meta) {
+                                         const RingMeta& meta,
+                                         const CvmWriteFence& fence) {
     const std::string key = ClusterMetaKey(cluster_namespace);
     std::string value;
     ErrorCode err = SerializeRingMeta(meta, value);
     if (err != ErrorCode::OK) {
         return err;
     }
-    return EtcdHelper::Put(key.data(), key.size(), value.data(), value.size());
+    std::string old;
+    EtcdRevisionId mod = 0, read = 0;
+    err = EtcdHelper::GetRevisioned(key, false, old, mod, read);
+    if (err == ErrorCode::OK) {
+        RingMeta existing;
+        err = DeserializeRingMeta(old, existing);
+        if (err != ErrorCode::OK || existing.slot_group_count != 0) {
+            return err;
+        }
+    } else if (err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return err;
+    }
+    return EtcdHelper::TxnCompareAndPut(
+        {{MasterRegistrationKey(cluster_namespace, fence.master_id),
+          EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+          {},
+          fence.term},
+         {key, EtcdHelper::TxnCompareKind::kModRevisionEquals, {}, mod}},
+        {{key, value}});
 }
 
 ErrorCode EtcdViewStore::LoadClusterMeta(const std::string& cluster_namespace,
@@ -474,19 +501,160 @@ ErrorCode EtcdViewStore::DeserializeRingSlotAssign(const std::string& in,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdViewStore::CreateRingSlotAssign(
-    const std::string& cluster_namespace, const RingSlotAssign& assign) {
-    if (assign.primary_id.empty() || assign.epoch == 0) {
+namespace {
+
+ErrorCode StoreRingSlotAndRoute(
+    const std::string& ns, const RingSlotAssign& assignment,
+    std::vector<EtcdHelper::TxnCompare> compares,
+    const RingSlotAssign* previous, const CvmWriteFence& fence,
+    const std::vector<std::string>& delete_keys = std::vector<std::string>{},
+    const std::string* cold_start_cursor = nullptr) {
+    if (fence.master_id.empty() || fence.term <= 0) {
         return ErrorCode::INVALID_PARAMS;
     }
-    std::string value;
-    ErrorCode err = SerializeRingSlotAssign(assign, value);
+    compares.push_back({MasterRegistrationKey(ns, fence.master_id),
+                        EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+                        {},
+                        fence.term});
+    std::string assignment_value;
+    auto err =
+        EtcdViewStore::SerializeRingSlotAssign(assignment, assignment_value);
     if (err != ErrorCode::OK) {
         return err;
     }
-    const std::string key = RingSlotAssignKey(cluster_namespace, assign.rank);
-    return EtcdHelper::Create(key.data(), key.size(), value.data(),
-                              value.size());
+    std::vector<EtcdHelper::TxnPut> puts{
+        {RingSlotAssignKey(ns, assignment.rank), std::move(assignment_value)},
+        {RankOpLogFenceKey(ns, assignment.rank),
+         RankOpLogFenceValue(assignment.primary_id, assignment.epoch)}};
+    if (cold_start_cursor) {
+        compares.push_back(
+            {BuildDurablePrefixKey(ns, PartitionOpLogSourceId(assignment.rank)),
+             EtcdHelper::TxnCompareKind::kValueEquals, *cold_start_cursor});
+        puts.push_back({BuildPartitionColdStartKey(ns, assignment.rank),
+                        *cold_start_cursor});
+    }
+    if (previous && previous->primary_id == assignment.primary_id &&
+        previous->state == assignment.state &&
+        previous->migrating_to_id == assignment.migrating_to_id &&
+        previous->epoch == assignment.epoch) {
+        return EtcdHelper::TxnCompareAndPut(compares, puts, delete_keys);
+    }
+
+    const auto key = RouteTableKey(ns);
+    std::string raw;
+    EtcdRevisionId mod_revision = 0, read_revision = 0;
+    err =
+        EtcdHelper::GetRevisioned(key, false, raw, mod_revision, read_revision);
+    RouteTable table;
+    std::vector<MasterRegistration> members;
+    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        RingMeta meta;
+        ViewVersionId revision = 0;
+        err = EtcdViewStore::LoadClusterMeta(ns, meta, revision);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        std::vector<RingSlotAssign> assignments;
+        err = EtcdViewStore::LoadAllRingSlotAssigns(ns, assignments, revision);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        err = EtcdViewStore::LoadAllMasters(ns, members, revision);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+        table = BuildRouteTable(assignments, members,
+                                std::max(1u, meta.slot_group_count),
+                                meta.slot_count);
+    } else if (err == ErrorCode::OK) {
+        err = EtcdViewStore::DeserializeRouteTable(raw, table);
+        if (err != ErrorCode::OK) {
+            return err;
+        }
+    } else {
+        return err;
+    }
+    if (assignment.rank >= table.partition_count) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    auto entry = std::lower_bound(table.entries.begin(), table.entries.end(),
+                                  assignment.rank,
+                                  [](const RouteEntry& route, uint32_t rank) {
+                                      return route.rank < rank;
+                                  });
+    const bool exists =
+        entry != table.entries.end() && entry->rank == assignment.rank;
+    const auto address = [&](const std::string& id,
+                             bool migration) -> std::string {
+        if (id.empty()) {
+            return {};
+        }
+        if (exists && id == entry->owner_id && !entry->owner_address.empty()) {
+            return entry->owner_address;
+        }
+        if (exists && migration && previous &&
+            id == previous->migrating_to_id &&
+            !entry->migrating_to_address.empty()) {
+            return entry->migrating_to_address;
+        }
+        const auto member = std::find_if(
+            members.begin(), members.end(),
+            [&](const MasterRegistration& m) { return m.master_id == id; });
+        if (member != members.end()) {
+            return member->address.empty() ? id : member->address;
+        }
+        MasterRegistration registration;
+        ViewVersionId revision = 0;
+        std::string value;
+        const auto member_key = MasterRegistrationKey(ns, id);
+        if (EtcdHelper::Get(member_key.data(), member_key.size(), value,
+                            revision) == ErrorCode::OK &&
+            EtcdViewStore::DeserializeMasterRegistration(value, registration) ==
+                ErrorCode::OK &&
+            !registration.address.empty()) {
+            return registration.address;
+        }
+        return id;
+    };
+    RouteEntry route{assignment.rank,
+                     assignment.primary_id,
+                     address(assignment.primary_id, false),
+                     assignment.epoch,
+                     assignment.state,
+                     assignment.migrating_to_id == assignment.primary_id
+                         ? std::string{}
+                         : address(assignment.migrating_to_id, true)};
+    if (exists) {
+        *entry = std::move(route);
+    } else {
+        table.entries.insert(entry, std::move(route));
+    }
+    ++table.version;
+    err = EtcdViewStore::SerializeRouteTable(table, raw);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    compares.push_back({key,
+                        EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                        {},
+                        mod_revision});
+    puts.push_back({key, std::move(raw)});
+    return EtcdHelper::TxnCompareAndPut(compares, puts, delete_keys);
+}
+
+}  // namespace
+
+ErrorCode EtcdViewStore::CreateRingSlotAssign(
+    const std::string& cluster_namespace, const RingSlotAssign& assign,
+    const CvmWriteFence& fence) {
+    if (assign.primary_id.empty() || assign.epoch == 0) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+    const auto key = RingSlotAssignKey(cluster_namespace, assign.rank);
+    return StoreRingSlotAndRoute(
+        cluster_namespace, assign,
+        {{key, EtcdHelper::TxnCompareKind::kKeyNotExists}}, nullptr, fence);
 }
 
 ErrorCode EtcdViewStore::LoadRingSlotAssign(
@@ -553,122 +721,55 @@ ErrorCode EtcdViewStore::CASSwitchRingSlotOwner(
     const std::string& cluster_namespace, uint32_t rank,
     uint64_t expected_epoch, const std::string& new_primary_id,
     SlotState new_state, const std::string& migrating_to_id,
-    RingSlotAssign& out, const std::vector<std::string>* new_standby_ids) {
+    RingSlotAssign& out, const std::vector<std::string>* new_standby_ids,
+    const CvmWriteFence& fence, const std::string& recovery_source_id,
+    bool clear_intent, const std::string* cold_start_cursor) {
     if (new_primary_id.empty()) {
         return ErrorCode::INVALID_PARAMS;
     }
 
-    RingSlotAssign current;
-    ViewVersionId version = 0;
+    const auto key = RingSlotAssignKey(cluster_namespace, rank);
+    std::string raw;
+    EtcdRevisionId mod_revision = 0, read_revision = 0;
     ErrorCode err =
-        LoadRingSlotAssign(cluster_namespace, rank, current, version);
+        EtcdHelper::GetRevisioned(key, false, raw, mod_revision, read_revision);
+    RingSlotAssign current;
+    if (err == ErrorCode::OK) {
+        err = DeserializeRingSlotAssign(raw, current);
+    }
     if (err != ErrorCode::OK) {
         return err;
     }
-    if (current.epoch != expected_epoch) {
+    if (current.rank != rank || current.epoch != expected_epoch) {
         return ErrorCode::STALE_ROUTE;
-    }
-
-    std::string old_value;
-    err = SerializeRingSlotAssign(current, old_value);
-    if (err != ErrorCode::OK) {
-        return err;
     }
 
     out = current;
     out.primary_id = new_primary_id;
     out.state = static_cast<int32_t>(new_state);
     out.migrating_to_id = migrating_to_id;
-    out.epoch = expected_epoch + 1;
+    out.recovery_source_id = recovery_source_id;
+    out.epoch =
+        expected_epoch +
+        (current.primary_id != out.primary_id || cold_start_cursor ? 1 : 0);
     if (new_standby_ids != nullptr) {
         out.standby_ids = *new_standby_ids;
     }
 
-    std::string new_value;
-    err = SerializeRingSlotAssign(out, new_value);
-    if (err != ErrorCode::OK) {
-        return err;
-    }
-    const std::string key = RingSlotAssignKey(cluster_namespace, rank);
-    err = EtcdHelper::TxnCompareAndPut(
-        {{key, EtcdHelper::TxnCompareKind::kValueEquals, old_value}},
-        {{key, new_value}});
+    err = StoreRingSlotAndRoute(
+        cluster_namespace, out,
+        {{key,
+          EtcdHelper::TxnCompareKind::kModRevisionEquals,
+          {},
+          mod_revision}},
+        &current, fence,
+        clear_intent ? std::vector<std::string>{ReshardIntentKey(
+                           cluster_namespace, rank)}
+                     : std::vector<std::string>{},
+        cold_start_cursor);
     return err == ErrorCode::ETCD_TRANSACTION_FAIL ? ErrorCode::STALE_ROUTE
                                                     : err;
 }
-
-ErrorCode EtcdViewStore::AdoptRankViaCAS(
-    const std::string& cluster_namespace, uint32_t rank,
-    uint64_t expected_epoch, const std::string& new_primary_id,
-    SlotState new_state, const std::string& migrating_to_id,
-    RingSlotAssign& out_assign, const std::vector<std::string>* new_standbys,
-    const char* reason, const std::string& old_owner,
-    bool success_as_warning, bool clear_intent) {
-    // 归属推进组合原语（模板方法在调用方，此处是被复用的「过程骨架」）：
-    // CAS 切换 + 可选幂等删 reshard_intent + 统一结构化日志。五处调用点
-    //（晋升/补位接管/兼管自愈/driver 阶段1-2）的共性提取；竞争让位
-    //（STALE）是正常结果打 INFO，防多 standby 并发时刷 WARNING。
-    // clear_intent 见头文件：driver 流程内推进必须传 false（intent 是其
-    // 断点续传依据），接管语义传 true（残留意图与新视图矛盾）。
-    ErrorCode err = CASSwitchRingSlotOwner(
-        cluster_namespace, rank, expected_epoch, new_primary_id, new_state,
-        migrating_to_id, out_assign, new_standbys);
-    if (err != ErrorCode::OK) {
-        if (err == ErrorCode::STALE_ROUTE) {
-            LOG(INFO) << "rank ownership CAS lost (concurrent winner): "
-                         "rank="
-                      << rank << ", reason=" << reason
-                      << ", attempted_owner=" << new_primary_id;
-        } else {
-            LOG(WARNING) << "rank ownership CAS failed: rank=" << rank
-                         << ", reason=" << reason << ", err=" << err;
-        }
-        return err;
-    }
-
-    // 可选 intent 清理（幂等，key 不存在视为 OK）。失败不阻断接管——
-    // intent 随后由驱动路径（driver 重扫 / 晋升方）再次清理，记 WARNING
-    // 供排查。
-    if (clear_intent) {
-        const ErrorCode del = DeleteReshardIntent(cluster_namespace, rank);
-        if (del != ErrorCode::OK) {
-            LOG(WARNING) << "rank ownership advanced but intent cleanup "
-                            "failed: rank="
-                         << rank << ", reason=" << reason << ", err=" << del
-                         << " (will be retried by promotion paths)";
-        }
-    }
-
-    const char* intent_note = clear_intent
-                                  ? ", reshard_intent cleared (if any)"
-                                  : ", reshard_intent kept (driver in progress)";
-    if (success_as_warning) {
-        LOG(WARNING) << "rank ownership advanced (" << reason
-                     << "): rank=" << rank << ", old_owner=" << old_owner
-                     << ", new_owner=" << out_assign.primary_id
-                     << ", state="
-                     << (new_state == SlotState::kMigrating ? "kMigrating"
-                                                            : "kStable")
-                     << (new_state == SlotState::kMigrating
-                             ? ", migrating_to=" + migrating_to_id
-                             : intent_note)
-                     << ", new_epoch=" << out_assign.epoch;
-    } else {
-        LOG(INFO) << "rank ownership advanced (" << reason
-                 << "): rank=" << rank << ", old_owner=" << old_owner
-                 << ", new_owner=" << out_assign.primary_id
-                 << ", state=" << (new_state == SlotState::kMigrating
-                                       ? "kMigrating"
-                                       : "kStable")
-                 << (new_state == SlotState::kMigrating
-                         ? ", migrating_to=" + migrating_to_id
-                         : intent_note)
-                 << ", new_epoch=" << out_assign.epoch;
-    }
-    return ErrorCode::OK;
-}
-
-// ---- Master membership watch ----
 
 ErrorCode EtcdViewStore::WatchMasters(const std::string& cluster_namespace,
                                       ViewVersionId start_revision, void* ctx,
@@ -714,6 +815,196 @@ ErrorCode EtcdViewStore::WaitWatchRingSlotsStopped(
                                                   timeout_ms);
 }
 
+ErrorCode EtcdViewStore::SerializeRouteTable(const RouteTable& table,
+                                             std::string& out) {
+    try {
+        struct_json::to_json(table, out);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "SerializeRouteTable failed: " << e.what();
+        return ErrorCode::SERIALIZE_FAIL;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdViewStore::DeserializeRouteTable(const std::string& in,
+                                               RouteTable& out) {
+    try {
+        struct_json::from_json(out, in);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "DeserializeRouteTable failed: " << e.what();
+        return ErrorCode::DESERIALIZE_FAIL;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdViewStore::LoadRouteTable(const std::string& cluster_namespace,
+                                        RouteTable& out, std::string& raw) {
+    const std::string key = RouteTableKey(cluster_namespace);
+    EtcdRevisionId create_revision = 0;
+    ErrorCode err = EtcdHelper::Get(key.data(), key.size(), raw,
+                                    create_revision);
+    if (err != ErrorCode::OK) {
+        raw.clear();
+        return err;
+    }
+    return DeserializeRouteTable(raw, out);
+}
+
+ErrorCode EtcdViewStore::PublishRouteTable(
+    const std::string& cluster_namespace, const RouteTable& table,
+    const std::string& expected_raw, bool expect_absent,
+    const std::string& leader_key, EtcdRevisionId leader_create_revision) {
+    std::string value;
+    ErrorCode err = SerializeRouteTable(table, value);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    const std::string key = RouteTableKey(cluster_namespace);
+    std::vector<EtcdHelper::TxnCompare> compares;
+    if (!leader_key.empty()) {
+        compares.push_back({leader_key,
+                            EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+                            "", leader_create_revision});
+    }
+    if (expect_absent) {
+        compares.push_back(
+            {key, EtcdHelper::TxnCompareKind::kKeyNotExists, "", 0});
+    } else {
+        compares.push_back(
+            {key, EtcdHelper::TxnCompareKind::kValueEquals, expected_raw, 0});
+    }
+    return EtcdHelper::TxnCompareAndPut(compares, {{key, value}});
+}
+
+ErrorCode EtcdViewStore::WatchRouteTable(const std::string& cluster_namespace,
+                                         ViewVersionId start_revision,
+                                         void* ctx, WatchCallback cb) {
+    const std::string key = RouteTableKey(cluster_namespace);
+    return EtcdHelper::WatchWithPrefixFromRevision(key.data(), key.size(),
+                                                   start_revision, ctx, cb);
+}
+
+ErrorCode EtcdViewStore::CancelWatchRouteTable(
+    const std::string& cluster_namespace) {
+    const std::string key = RouteTableKey(cluster_namespace);
+    return EtcdHelper::CancelWatchWithPrefix(key.data(), key.size());
+}
+
+ErrorCode EtcdViewStore::WaitWatchRouteTableStopped(
+    const std::string& cluster_namespace, int timeout_ms) {
+    const std::string key = RouteTableKey(cluster_namespace);
+    return EtcdHelper::WaitWatchWithPrefixStopped(key.data(), key.size(),
+                                                  timeout_ms);
+}
+
+ErrorCode EtcdViewStore::LoadRankSnapshotJobs(
+    const std::string& cluster_namespace,
+    std::vector<std::pair<RankSnapshotJob, std::string>>& jobs) {
+    jobs.clear();
+    const auto prefix = RankSnapshotJobPrefix(cluster_namespace);
+    const auto end = PrefixEnd(prefix);
+    std::string json;
+    EtcdRevisionId revision = 0;
+    auto err =
+        EtcdHelper::GetRangeAsJson(prefix.data(), prefix.size(), end.data(),
+                                   end.size(), 0, json, revision);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    std::vector<RangeKvWithRevision> kvs;
+    err = ParseRangeJson(json, kvs);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    try {
+        for (auto& kv : kvs) {
+            RankSnapshotJob job;
+            struct_json::from_json(job, kv.value);
+            if (kv.key != RankSnapshotJobKey(cluster_namespace, job.rank)) {
+                return ErrorCode::DESERIALIZE_FAIL;
+            }
+            jobs.emplace_back(std::move(job), std::move(kv.value));
+        }
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Cannot decode partition snapshot job: " << e.what();
+        return ErrorCode::DESERIALIZE_FAIL;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdViewStore::UpdateRankSnapshotJob(
+    const std::string& cluster_namespace, const RankSnapshotJob& job,
+    const CvmWriteFence& fence, const std::string* remove_value) {
+    const auto key = RankSnapshotJobKey(cluster_namespace, job.rank);
+    std::vector<EtcdHelper::TxnCompare> compare{
+        {MasterRegistrationKey(cluster_namespace, fence.master_id),
+         EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+         {},
+         fence.term}};
+    if (remove_value) {
+        compare.push_back(
+            {key, EtcdHelper::TxnCompareKind::kValueEquals, *remove_value});
+        return EtcdHelper::TxnCompareAndPut(compare, {}, {key});
+    }
+    compare.push_back({key, EtcdHelper::TxnCompareKind::kKeyNotExists});
+    std::string raw;
+    try {
+        struct_json::to_json(job, raw);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Cannot encode partition snapshot job: " << e.what();
+        return ErrorCode::SERIALIZE_FAIL;
+    }
+    return EtcdHelper::TxnCompareAndPut(compare, {{key, raw}});
+}
+
+ErrorCode EtcdViewStore::LoadRebalanceControl(
+    const std::string& cluster_namespace, RebalanceControl& out,
+    std::string& raw) {
+    const std::string key = RebalanceControlKey(cluster_namespace);
+    EtcdRevisionId create_revision = 0;
+    ErrorCode err = EtcdHelper::Get(key.data(), key.size(), raw,
+                                    create_revision);
+    if (err != ErrorCode::OK) {
+        raw.clear();
+        return err;
+    }
+    try {
+        struct_json::from_json(out, raw);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Deserialize RebalanceControl failed: " << e.what();
+        return ErrorCode::DESERIALIZE_FAIL;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdViewStore::CASRebalanceControl(
+    const std::string& cluster_namespace, const RebalanceControl& next,
+    const std::string& expected_raw, bool expect_absent,
+    const CvmWriteFence* fence) {
+    std::string value;
+    try {
+        struct_json::to_json(next, value);
+    } catch (const std::exception& e) {
+        LOG(ERROR) << "Serialize RebalanceControl failed: " << e.what();
+        return ErrorCode::SERIALIZE_FAIL;
+    }
+    const std::string key = RebalanceControlKey(cluster_namespace);
+    EtcdHelper::TxnCompare cmp{
+        key,
+        expect_absent ? EtcdHelper::TxnCompareKind::kKeyNotExists
+                      : EtcdHelper::TxnCompareKind::kValueEquals,
+        expect_absent ? std::string() : expected_raw, 0};
+    std::vector<EtcdHelper::TxnCompare> compares{cmp};
+    if (fence) {
+        compares.push_back(
+            {MasterRegistrationKey(cluster_namespace, fence->master_id),
+             EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+             {},
+             fence->term});
+    }
+    return EtcdHelper::TxnCompareAndPut(compares, {{key, value}});
+}
+
 // ---- reshard 意图（reshard_intent/{rank}，§16.19.1）----
 
 namespace {
@@ -743,7 +1034,8 @@ ErrorCode DeserializeReshardIntent(const std::string& in,
 }  // namespace
 
 ErrorCode EtcdViewStore::CreateReshardIntent(
-    const std::string& cluster_namespace, const ReshardIntent& intent) {
+    const std::string& cluster_namespace, const ReshardIntent& intent,
+    const CvmWriteFence& fence) {
     if (intent.source_primary_id.empty() ||
         intent.target_primary_id.empty()) {
         return ErrorCode::INVALID_PARAMS;
@@ -754,8 +1046,13 @@ ErrorCode EtcdViewStore::CreateReshardIntent(
         return err;
     }
     const std::string key = ReshardIntentKey(cluster_namespace, intent.rank);
-    return EtcdHelper::Create(key.data(), key.size(), value.data(),
-                              value.size());
+    return EtcdHelper::TxnCompareAndPut(
+        {{MasterRegistrationKey(cluster_namespace, fence.master_id),
+          EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
+          {},
+          fence.term},
+         {key, EtcdHelper::TxnCompareKind::kKeyNotExists}},
+        {{key, value}});
 }
 
 ErrorCode EtcdViewStore::DeleteReshardIntent(

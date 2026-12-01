@@ -189,6 +189,8 @@ struct OrderedOpLogWriter::Impl {
     DurablePrefix durable_prefix{config.initial_durable_prefix};
     DurableWaiters durable_waiters;
     size_t open_waiting_slots{0};
+    size_t buffered_bytes{0};
+    std::map<uint32_t, size_t> pending_by_rank;
     std::unordered_set<uint64_t> active_reservations;
     std::deque<PendingEntry> committed_entries;
     std::vector<PendingEntry> ready_entries;
@@ -321,6 +323,22 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     if (!ValidateOpLogBatchEntry(entry, &reason)) {
         return reject_reservation(ErrorCode::INVALID_PARAMS);
     }
+    if (impl_->config.prepare_entry) {
+        const auto err = impl_->config.prepare_entry(entry);
+        if (err != ErrorCode::OK) {
+            return reject_reservation(err);
+        }
+    }
+    const size_t bytes = sizeof(entry) + entry.tenant_id.size() +
+                         entry.object_key.size() + entry.payload.size();
+    if (const size_t cap = impl_->config.max_buffered_bytes;
+        cap && bytes > cap - impl_->buffered_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    impl_->buffered_bytes += bytes;
+    if (entry.cvm_rank != UINT32_MAX) {
+        ++impl_->pending_by_rank[entry.cvm_rank];
+    }
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
     reservation.slots_ = 0;
@@ -372,12 +390,26 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     if (impl_->stop_requested) {
         return reject_reservation(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    for (const auto& entry : entries) {
+    size_t bytes = 0;
+    for (auto& entry : entries) {
         std::string reason;
         if (!ValidateOpLogBatchEntry(entry, &reason)) {
             return reject_reservation(ErrorCode::INVALID_PARAMS);
         }
+        if (impl_->config.prepare_entry) {
+            const auto err = impl_->config.prepare_entry(entry);
+            if (err != ErrorCode::OK) {
+                return reject_reservation(err);
+            }
+        }
+        bytes += sizeof(entry) + entry.tenant_id.size() +
+                 entry.object_key.size() + entry.payload.size();
     }
+    if (const size_t cap = impl_->config.max_buffered_bytes;
+        cap && bytes > cap - impl_->buffered_bytes) {
+        return reject_reservation(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+    }
+    impl_->buffered_bytes += bytes;
     reservation.writer_ = nullptr;
     reservation.id_ = 0;
     reservation.slots_ = 0;
@@ -390,6 +422,9 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
         entry.prefix_hash = 0;
         entry.sequence_id = impl_->next_sequence_id++;
         handles.push_back(PendingHandle(entry.sequence_id));
+        if (entry.cvm_rank != UINT32_MAX) {
+            ++impl_->pending_by_rank[entry.cvm_rank];
+        }
         Impl::PendingEntry pending{.entry = std::move(entry),
                                    .callback = callback};
         pending.group = group;
@@ -442,7 +477,14 @@ async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
 
 bool OrderedOpLogWriter::IsAccepting() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->accepting;
+    return impl_->accepting &&
+           (!impl_->config.max_buffered_bytes ||
+            impl_->buffered_bytes < impl_->config.max_buffered_bytes);
+}
+
+bool OrderedOpLogWriter::IsRankDrained(uint32_t rank) const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return !impl_->pending_by_rank.count(rank);
 }
 
 bool OrderedOpLogWriter::IsCallbackThread() const {
@@ -539,6 +581,16 @@ void OrderedOpLogWriter::Start() {
                     .observe_batch_record_callback_latency_us(latency_us);
 #endif
                 callback_entry.callback(callback_entry.entry);
+            }
+            const auto& entry = callback_entry.entry;
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->buffered_bytes -= sizeof(entry) + entry.tenant_id.size() +
+                                     entry.object_key.size() +
+                                     entry.payload.size();
+            const auto pending = impl_->pending_by_rank.find(entry.cvm_rank);
+            if (pending != impl_->pending_by_rank.end() &&
+                --pending->second == 0) {
+                impl_->pending_by_rank.erase(pending);
             }
         }
     });
@@ -690,7 +742,9 @@ void OrderedOpLogWriter::Start() {
 #endif
                     ++impl_->retry_count;
                     impl_->last_error = err;
-                    impl_->accepting = false;
+                    if (!impl_->config.buffer_during_retry) {
+                        impl_->accepting = false;
+                    }
                     impl_->retry_delay_ms = retry_delay.count();
                     impl_->PublishRuntime();
                     if (!retry_deadline.has_value() &&

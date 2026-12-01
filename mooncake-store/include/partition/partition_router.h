@@ -29,6 +29,7 @@ class PartitionRouter {
 
     // 读 cluster_meta + ring_slots/ 建 rank 路由表；ring_slots 空时回退
     // 本地建环（读成员列表 + submaster_count，§16.17.6 新旧混跑兜底）。
+    ErrorCode LoadRouteTable(const cvm::RouteTable& table);
     ErrorCode LoadFromEtcdSnapshot(const std::string& cluster_namespace);
 
     // slot → submaster_id（primary_master_id）；未命中返回 nullopt。
@@ -58,6 +59,7 @@ class PartitionRouter {
     // 未启用（回退 slot_to_submaster_ 建环表）。
     uint32_t group_count_{1};  // RingMeta.slot_group_count (G)
     std::vector<std::string> rank_to_primary_;
+    std::vector<std::string> migration_targets_;
     // 兼容旧路径/单测：显式逐 slot 覆盖（rank_to_primary_ 为空时兜底）。
     std::unordered_map<uint16_t, std::string> slot_to_submaster_;
 };

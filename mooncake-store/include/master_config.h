@@ -161,6 +161,9 @@ struct MasterConfig {
     // 默认 1 保持单主行为；>1 时多 submaster 均分 slot，超出 k 名自动降级为
     // standby。
     uint32_t submaster_count = 1;
+    uint32_t expected_submaster_count = 0;
+    uint32_t submaster_standby_copies = 1;
+    std::string ha_mode{"single_master"};
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled.
     uint16_t cvm_http_port = 0;
@@ -332,6 +335,9 @@ class MasterServiceSupervisorConfig {
     std::string cluster_id = DEFAULT_CLUSTER_ID;
     // 集群中允许同时 serving 的 submaster 上限（CVM 名额协调，先到先得）。
     uint32_t submaster_count = 1;
+    uint32_t expected_submaster_count = 0;
+    uint32_t submaster_standby_copies = 1;
+    std::string ha_mode{"single_master"};
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled.
     uint16_t cvm_http_port = 0;
@@ -536,6 +542,9 @@ class MasterServiceSupervisorConfig {
         local_hostname = rpc_address + ":" + std::to_string(rpc_port);
         cluster_id = config.cluster_id;
         submaster_count = config.submaster_count;
+        expected_submaster_count = config.expected_submaster_count;
+        submaster_standby_copies = config.submaster_standby_copies;
+        ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
@@ -762,6 +771,7 @@ class WrappedMasterServiceConfig {
     // 默认 1 保持单主行为；>1 时多 submaster 均分 slot，超出 k 名自动降级为
     // standby。
     uint32_t submaster_count = 1;
+    std::string ha_mode{"single_master"};
     // 资源事实（Store 注册时上报到 SegmentDescriptor，供 vsegment 自动发现
     // 使用，不应由用户在配额文件中手写）：
     //   cvm_segment_default_medium —— 本集群 segment 的物理介质标识，与
@@ -884,6 +894,7 @@ class WrappedMasterServiceConfig {
         oplog_batch_max_entries = config.oplog_batch_max_entries;
         cluster_id = config.cluster_id;
         submaster_count = config.submaster_count;
+        ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
@@ -1029,6 +1040,7 @@ class WrappedMasterServiceConfig {
         cluster_id = config.cluster_id;
         master_id = config.local_hostname;
         submaster_count = config.submaster_count;
+        ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
@@ -1518,6 +1530,7 @@ class MasterServiceConfig {
     // 默认 1 保持单主行为；>1 时多 submaster 均分 slot，超出 k 名自动降级为
     // standby。
     uint32_t submaster_count = 1;
+    std::string ha_mode{"single_master"};
     // 资源事实（Store 注册时上报到 SegmentDescriptor，供 vsegment 自动发现
     // 使用，不应由用户在配额文件中手写）：
     //   cvm_segment_default_medium —— 本集群 segment 的物理介质标识，与
@@ -1637,6 +1650,7 @@ class MasterServiceConfig {
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;
         submaster_count = config.submaster_count;
+        ha_mode = config.ha_mode;
         cvm_segment_default_medium = config.cvm_segment_default_medium;
         cvm_segments_vsegment_exclusive =
             config.cvm_segments_vsegment_exclusive;

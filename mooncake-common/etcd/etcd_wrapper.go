@@ -617,6 +617,49 @@ func EtcdStoreGetWrapper(key *C.char, keySize C.int, value **C.char,
 	}
 }
 
+//export EtcdStoreProbeQuorumWrapper
+func EtcdStoreProbeQuorumWrapper(key *C.char, keySize C.int, timeoutMs C.int) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	_, err := cli.Get(ctx, C.GoStringN(key, keySize))
+	if err != nil {
+		return -1
+	}
+	return 0
+}
+
+//export EtcdStoreGetRevisionedWrapper
+func EtcdStoreGetRevisionedWrapper(key *C.char, keySize C.int, serializable C.int,
+	value **C.char, valueSize *C.int, modRevision *int64, readRevision *int64) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var opts []clientv3.OpOption
+	if serializable != 0 {
+		opts = append(opts, clientv3.WithSerializable())
+	}
+	resp, err := cli.Get(ctx, C.GoStringN(key, keySize), opts...)
+	if err != nil {
+		return -1
+	}
+	*readRevision = resp.Header.Revision
+	if len(resp.Kvs) == 0 {
+		return -2
+	}
+	kv := resp.Kvs[0]
+	*value = (*C.char)(C.CBytes(kv.Value))
+	*valueSize = C.int(len(kv.Value))
+	*modRevision = kv.ModRevision
+	return 0
+}
+
 //export EtcdStoreGrantLeaseWrapper
 func EtcdStoreGrantLeaseWrapper(ttl int64, leaseId *int64, errMsg **C.char) int {
 	cli := getStoreClient()
@@ -956,6 +999,21 @@ func hasKeepAliveContext(leaseId int64) bool {
 	return exists
 }
 
+//export EtcdStoreKeepAliveOnceWrapper
+func EtcdStoreKeepAliveOnceWrapper(leaseId int64, timeoutMs C.int) int {
+	cli := getStoreClient()
+	if cli == nil {
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+	resp, err := cli.KeepAliveOnce(ctx, clientv3.LeaseID(leaseId))
+	if err != nil || resp == nil || resp.TTL <= 0 {
+		return -1
+	}
+	return 0
+}
+
 //export EtcdStoreKeepAliveWrapper
 func EtcdStoreKeepAliveWrapper(leaseId int64, errMsg **C.char) int {
 	storeCli := getStoreClient()
@@ -1231,6 +1289,8 @@ func EtcdStoreTxnCompareAndPutWrapper(compareKeys **C.char, compareKeySizes *C.i
 				cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(k), "=", 0))
 			case 2:
 				cmps = append(cmps, clientv3.Compare(clientv3.CreateRevision(k), "=", compareRevisionList[i]))
+			case 3:
+				cmps = append(cmps, clientv3.Compare(clientv3.ModRevision(k), "=", compareRevisionList[i]))
 			default:
 				*errMsg = C.CString("unsupported compare kind")
 				return -1
@@ -1453,6 +1513,16 @@ func EtcdStoreDeleteRangeWrapper(startKey *C.char, startKeySize C.int, endKey *C
 
 //export EtcdStoreWatchWithPrefixFromRevisionWrapper
 func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+	p := C.GoStringN(prefix, prefixSize)
+	return watchStoreKey(p, p, startRevision, false, callbackContext, callbackFunc, errMsg)
+}
+
+//export EtcdStoreWatchKeyFromRevisionWrapper
+func EtcdStoreWatchKeyFromRevisionWrapper(key *C.char, keySize C.int, handle *C.char, handleSize C.int, startRevision C.longlong, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
+	return watchStoreKey(C.GoStringN(key, keySize), C.GoStringN(handle, handleSize), startRevision, true, callbackContext, callbackFunc, errMsg)
+}
+
+func watchStoreKey(key string, p string, startRevision C.longlong, exact bool, callbackContext unsafe.Pointer, callbackFunc unsafe.Pointer, errMsg **C.char) int {
 	cli := getStoreClient()
 	if cli == nil {
 		*errMsg = C.CString("etcd client not initialized")
@@ -1462,8 +1532,6 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 		*errMsg = C.CString("callback function is nil")
 		return -1
 	}
-	p := C.GoStringN(prefix, prefixSize)
-
 	ctx, cancel := context.WithCancel(context.Background())
 
 	storePrefixWatchMutex.Lock()
@@ -1516,11 +1584,16 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 
 		// WithCreatedNotify makes etcd send an initial response with
 		// Created == true as soon as the watch is registered server-side.
-		opts := []clientv3.OpOption{clientv3.WithPrefix(), clientv3.WithCreatedNotify()}
+		opts := []clientv3.OpOption{clientv3.WithCreatedNotify()}
+		if exact {
+			opts = append(opts, clientv3.WithProgressNotify())
+		} else {
+			opts = append(opts, clientv3.WithPrefix())
+		}
 		if startRevision > 0 {
 			opts = append(opts, clientv3.WithRev(int64(startRevision)))
 		}
-		watchChan := cli.Watch(ctx, p, opts...)
+		watchChan := cli.Watch(ctx, key, opts...)
 
 		for {
 			select {
@@ -1542,6 +1615,10 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 				if watchResp.Created {
 					signalCreated(true)
 				}
+				if exact && watchResp.CompactRevision > 0 {
+					C.call_watch_cb(callbackFunc, callbackContext, nil, 0, nil, 0, 3, C.longlong(watchResp.CompactRevision))
+					return
+				}
 				if watchResp.Err() != nil {
 					// Watch error. Check if context was cancelled.
 					select {
@@ -1560,6 +1637,9 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 					respRev = watchResp.Header.Revision
 				}
 
+				if exact && watchResp.IsProgressNotify() {
+					C.call_watch_cb(callbackFunc, callbackContext, nil, 0, nil, 0, 4, C.longlong(respRev))
+				}
 				for _, event := range watchResp.Events {
 					select {
 					case <-ctx.Done():
@@ -1590,7 +1670,7 @@ func EtcdStoreWatchWithPrefixFromRevisionWrapper(prefix *C.char, prefixSize C.in
 					modRev := C.longlong(0)
 					if event.Kv != nil {
 						evRev := event.Kv.ModRevision
-						if respRev > evRev {
+						if !exact && respRev > evRev {
 							evRev = respRev
 						}
 						modRev = C.longlong(evRev)

@@ -63,12 +63,13 @@ class EtcdViewStore {
         ViewVersionId& version);
 
     // ---- Master registration ----
-    static ErrorCode RegisterMaster(const std::string& cluster_namespace,
-                                    const MasterRegistration& reg,
-                                    EtcdLeaseId lease_id);
+    static ErrorCode RegisterMaster(
+        const std::string& cluster_namespace, const MasterRegistration& reg,
+        EtcdLeaseId lease_id, EtcdRevisionId* registration_revision = nullptr);
     static ErrorCode UpdateMasterRole(const std::string& cluster_namespace,
                                       const std::string& master_id,
-                                      MasterRole role, EtcdLeaseId lease_id);
+                                      MasterRole role,
+                                      EtcdRevisionId registration_revision);
     static ErrorCode LoadAllMasters(const std::string& cluster_namespace,
                                     std::vector<MasterRegistration>& out,
                                     ViewVersionId& version);
@@ -78,7 +79,8 @@ class EtcdViewStore {
     // §16.14.2). Masters write it once at startup (idempotent); clients read it
     // to derive the same primary ring locally.
     static ErrorCode SaveClusterMeta(const std::string& cluster_namespace,
-                                     const RingMeta& meta);
+                                     const RingMeta& meta,
+                                     const CvmWriteFence& fence);
     static ErrorCode LoadClusterMeta(const std::string& cluster_namespace,
                                      RingMeta& out, ViewVersionId& version);
 
@@ -92,38 +94,8 @@ class EtcdViewStore {
     // 初始声明（kKeyNotExists 事务，§16.14.5①）：并发声明同一 rank 仅一个
     // 成功；key 已存在返回 ETCD_TRANSACTION_FAIL，调用方读回校验即可。
     static ErrorCode CreateRingSlotAssign(const std::string& cluster_namespace,
-                                          const RingSlotAssign& assign);
-
-    // ---- 归属推进组合原语（CAS + 残留清理 + 结构化日志）----
-    // 「CAS 切换 owner/状态 + 可选幂等删 reshard_intent + 统一日志」
-    // 的五处共性提取（晋升/补位接管/兼管自愈/reshard driver 阶段1-2/
-    // 管理员路径）。参数与 CASSwitchRingSlotOwner 一致，附加：
-    //   reason    —— 日志语境（"promoted"/"took over"/"claimed"...），
-    //                使各路径日志可 grep 区分；
-    //   old_owner —— 日志字段（通常 = current.primary_id）；
-    //   success_as_warning —— 成功日志用 WARNING 而非 INFO（数据冷重建
-    //                类接管需要运维立即知晓，如兼管自愈）；
-    //   clear_intent —— CAS 成功后是否删本 rank 的 reshard_intent。
-    //                「接管」语义（晋升/冷启动/自愈覆盖 kMigrating）传
-    //                true（残留意图与新视图矛盾，§16.16.7）；「driver
-    //                流程内推进」（reshard begin/owner switch/resume）
-    //                传 false——intent 是 driver 断点续传的依据，必须
-    //                由 driver 全流程完成（含 ack）后才删，阶段2 切
-    //                owner 不代表迁移结束（阶段3 安装、阶段4 ack 未做）。
-    // 返回值与 CASSwitchRingSlotOwner 相同（OK / STALE_ROUTE / ...），
-    // out_assign 仅在 OK 时有效。日志语义：OK → INFO/WARNING（由参数）；
-    // STALE → INFO（竞争让位，非异常）；其他失败 → WARNING。
-    static ErrorCode AdoptRankViaCAS(const std::string& cluster_namespace,
-                                     uint32_t rank, uint64_t expected_epoch,
-                                     const std::string& new_primary_id,
-                                     SlotState new_state,
-                                     const std::string& migrating_to_id,
-                                     RingSlotAssign& out_assign,
-                                     const std::vector<std::string>* new_standbys,
-                                     const char* reason,
-                                     const std::string& old_owner,
-                                     bool success_as_warning = false,
-                                     bool clear_intent = true);
+                                          const RingSlotAssign& assign,
+                                          const CvmWriteFence& fence);
 
     // 读取单 rank 归属。value 内 rank 与 key 不一致视为 etcd 数据损坏，
     // 返回 INTERNAL_ERROR（防写错槽）。
@@ -147,8 +119,10 @@ class EtcdViewStore {
         const std::string& cluster_namespace, uint32_t rank,
         uint64_t expected_epoch, const std::string& new_primary_id,
         SlotState new_state, const std::string& migrating_to_id,
-        RingSlotAssign& out,
-        const std::vector<std::string>* new_standby_ids = nullptr);
+        RingSlotAssign& out, const std::vector<std::string>* new_standby_ids,
+        const CvmWriteFence& fence, const std::string& recovery_source_id = {},
+        bool clear_intent = false,
+        const std::string* cold_start_cursor = nullptr);
 
     // ---- Partition 路由（§5.2 vsegment 预留接口，仅存 owner + epoch）----
     // 注意：ETCD 只保存路由（owner + epoch），不保存 free extents / 完整 view。
@@ -203,11 +177,48 @@ class EtcdViewStore {
     static ErrorCode WaitWatchRingSlotsStopped(
         const std::string& cluster_namespace, int timeout_ms);
 
+    static ErrorCode SerializeRouteTable(const RouteTable& table,
+                                         std::string& out);
+    static ErrorCode DeserializeRouteTable(const std::string& in,
+                                           RouteTable& out);
+    static ErrorCode LoadRouteTable(const std::string& cluster_namespace,
+                                    RouteTable& out, std::string& raw);
+    static ErrorCode PublishRouteTable(const std::string& cluster_namespace,
+                                       const RouteTable& table,
+                                       const std::string& expected_raw,
+                                       bool expect_absent,
+                                       const std::string& leader_key,
+                                       EtcdRevisionId leader_create_revision);
+    static ErrorCode WatchRouteTable(const std::string& cluster_namespace,
+                                     ViewVersionId start_revision, void* ctx,
+                                     WatchCallback cb);
+    static ErrorCode CancelWatchRouteTable(
+        const std::string& cluster_namespace);
+    static ErrorCode WaitWatchRouteTableStopped(
+        const std::string& cluster_namespace, int timeout_ms);
+
+    static ErrorCode LoadRankSnapshotJobs(
+        const std::string& cluster_namespace,
+        std::vector<std::pair<RankSnapshotJob, std::string>>& jobs);
+    static ErrorCode UpdateRankSnapshotJob(
+        const std::string& cluster_namespace, const RankSnapshotJob& job,
+        const CvmWriteFence& fence, const std::string* remove_value = nullptr);
+
+    static ErrorCode LoadRebalanceControl(const std::string& cluster_namespace,
+                                          RebalanceControl& out,
+                                          std::string& raw);
+    static ErrorCode CASRebalanceControl(const std::string& cluster_namespace,
+                                         const RebalanceControl& next,
+                                         const std::string& expected_raw,
+                                         bool expect_absent,
+                                         const CvmWriteFence* fence = nullptr);
+
     // ---- reshard 意图（reshard_intent/{rank}，§16.19.1，P4）----
     // 显式迁移意图：kKeyNotExists 事务写入（已存在返回
     // ETCD_TRANSACTION_FAIL——同 rank 并发发起仅一个成立，幂等重试读回即可）。
     static ErrorCode CreateReshardIntent(const std::string& cluster_namespace,
-                                         const ReshardIntent& intent);
+                                         const ReshardIntent& intent,
+                                         const CvmWriteFence& fence);
 
     // 幂等删除（key 不存在视为 OK）：迁移完成 / 晋升覆盖 kMigrating 时清理
     // 残留意图（§16.15.4 / §16.16.7），防止把新 owner 误拉入多余迁移。

@@ -2411,6 +2411,13 @@ tl::expected<bool, ErrorCode> WrappedMasterService::TrySelfRecoverFromOpLog() {
     return master_service_.TrySelfRecoverFromOpLog();
 }
 
+ErrorCode WrappedMasterService::MaterializeCvmRank(
+    uint32_t rank, uint64_t epoch,
+    const std::vector<StandbyObjectEntry>& objects,
+    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegments) {
+    return master_service_.MaterializeCvmRank(rank, epoch, objects, vsegments);
+}
+
 ErrorCode WrappedMasterService::AdoptMaterializeFromDeadOwner(
     const std::string& source_id, bool& stream_present) {
     return master_service_.AdoptMaterializeFromDeadOwner(source_id,
@@ -2511,6 +2518,15 @@ std::string MasterService::GetVSegmentStorageLogLine() const {
 
 std::string WrappedMasterService::GetVSegmentStorageLogLine() const {
     return master_service_.GetVSegmentStorageLogLine();
+}
+
+tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterEtcdOutage(
+    const std::string& cluster, const std::string& master_id) {
+    if (cluster != master_service_.cluster_id() ||
+        master_id != master_service_.master_id()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    return master_service_.IsCvmEtcdUnavailable();
 }
 
 tl::expected<InterMasterHandshakeResponse, ErrorCode>
@@ -2760,6 +2776,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterFreeReplicas,
         &WrappedMasterService::InterMasterGetReplicaList,
         &WrappedMasterService::InterMasterHandshake,
+        &WrappedMasterService::InterMasterEtcdOutage,
         &WrappedMasterService::InterMasterPutStart,
         &WrappedMasterService::InterMasterUpsertStart,
         &WrappedMasterService::RemoveObjectHeartbeat,

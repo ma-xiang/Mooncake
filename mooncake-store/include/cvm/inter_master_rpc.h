@@ -50,7 +50,7 @@ class InterMasterRpcClient {
     // the segment is unmounted).
     static constexpr size_t kMaxBroadcastFreeQueueSize = 100000;
 
-    InterMasterRpcClient();
+    explicit InterMasterRpcClient(bool control_probe = false);
 
     ~InterMasterRpcClient();
 
@@ -82,6 +82,10 @@ class InterMasterRpcClient {
     // summary. Used both for channel verification and liveness probing.
     tl::expected<InterMasterHandshakeResponse, ErrorCode> Handshake(
         const std::string& master_id);
+
+    tl::expected<bool, ErrorCode> ProbeEtcdOutage(const std::string& address,
+                                                  const std::string& cluster,
+                                                  const std::string& master_id);
 
     // Handshakes every known member except `self_master_id` (logging-only
     // helper for startup verification). Returns the number of successes.
