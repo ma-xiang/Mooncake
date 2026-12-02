@@ -184,9 +184,11 @@ struct RingSlotAssign {
     std::string migrating_to_id;          // reshard 目标 primary（kStable 时为空）
     uint64_t epoch{0};                    // 乐观锁版本号，owner 每次切换 +1（跨代 fencing）
     std::string recovery_source_id;
+    EtcdRevisionId mod_revision{0};  // etcd metadata, excluded from JSON.
+    uint64_t cold_epoch{0};  // Last cold reset, retained across handoffs.
 };
 YLT_REFL(RingSlotAssign, rank, primary_id, standby_ids, state, migrating_to_id,
-         epoch, recovery_source_id);
+         epoch, recovery_source_id, cold_epoch);
 
 struct RouteEntry {
     uint32_t rank{0};

@@ -28,6 +28,7 @@ class PartitionOpLogReplica {
     bool history_lost() const { return history_lost_; }
     bool stream_present() const { return stream_present_; }
     DurablePrefix cursor() const { return cursor_; }
+    size_t ObjectCount() const { return metadata_.GetKeyCount(); }
     void SnapshotObjects(std::vector<StandbyObjectEntry>& out) const;
     std::vector<vsegment::PartitionVSegmentSnapshot> VSegments() const;
 

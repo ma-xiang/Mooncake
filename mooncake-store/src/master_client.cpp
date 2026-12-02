@@ -32,6 +32,7 @@
 #include "etcd_helper.h"
 #include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
+#include "cvm/ha_policy.h"
 #include "cvm/slot_hash.h"
 #include "partition/kv_hash_map.h"
 #include "master_metric_manager.h"
@@ -1269,7 +1270,7 @@ EtcdRevisionId MasterClient::RouteRevision() const {
 ErrorCode MasterClient::ApplyRouteTable(std::string_view value,
                                         EtcdRevisionId revision) {
     std::lock_guard<std::mutex> lock(routing_config_mutex_);
-    if (revision <= route_revision_) {
+    if (!cvm::ShouldAcceptRouteRevision(route_revision_, revision)) {
         return ErrorCode::OK;
     }
     cvm::RouteTable table;
@@ -1347,7 +1348,7 @@ ErrorCode MasterClient::RefreshSubmasterRouting(EtcdRevisionId previous) {
         }
     }
     EtcdRevisionId read_revision = 0;
-    return ReloadRouteTable(false, read_revision);
+    return ReloadRouteTable(true, read_revision);
 }
 
 std::optional<std::string> MasterClient::ResolveSubmaster(

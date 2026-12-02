@@ -61,9 +61,19 @@ inline RouteTable BuildRouteTable(const std::vector<RingSlotAssign>& assigns,
     return table;
 }
 
-inline bool ShouldAcceptRouteTable(uint64_t current_version,
-                                   const RouteTable& incoming) {
-    return incoming.version > current_version;
+inline bool ShouldAcceptRouteRevision(EtcdRevisionId current,
+                                      EtcdRevisionId incoming) {
+    return incoming > current;
+}
+
+inline bool IsColdAllocation(uint64_t allocation_epoch, uint64_t cold_epoch) {
+    return allocation_epoch != 0 && allocation_epoch < cold_epoch;
+}
+
+// A live standby gets the remainder of the takeover window to catch up.
+inline bool CanStartColdTakeover(bool has_live_standby,
+                                 bool takeover_window_expired) {
+    return !has_live_standby || takeover_window_expired;
 }
 
 struct RebalanceMove {
@@ -84,11 +94,6 @@ struct RebalanceInput {
 inline std::optional<RebalanceMove> PlanRebalanceStep(
     const RebalanceInput& in) {
     if (in.members.empty()) return std::nullopt;
-    for (const auto& a : in.assigns) {
-        if (static_cast<SlotState>(a.state) == SlotState::kMigrating) {
-            return std::nullopt;
-        }
-    }
     std::vector<MasterRegistration> ordered = in.members;
     std::sort(ordered.begin(), ordered.end(), MasterRegistrationRankLess);
     std::map<std::string, size_t> order;
@@ -129,7 +134,11 @@ inline std::optional<RebalanceMove> PlanRebalanceStep(
     const RingSlotAssign* best = nullptr;
     int best_score = -1;
     for (const RingSlotAssign* a : owned[donor]) {
-        if (in.pinned_ranks.count(a->rank)) continue;
+        // An in-flight rank still counts toward its current owner's load.
+        if (in.pinned_ranks.count(a->rank) ||
+            a->state == static_cast<int32_t>(SlotState::kMigrating)) {
+            continue;
+        }
         int score = 0;
         if (std::find(a->standby_ids.begin(), a->standby_ids.end(),
                       receiver) != a->standby_ids.end()) {

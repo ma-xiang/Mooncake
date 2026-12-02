@@ -9,7 +9,6 @@
 #include <limits>
 #include <map>
 #include <mutex>
-#include <random>
 #include <set>
 #include <thread>
 #include <utility>
@@ -35,6 +34,7 @@ namespace {
 
 constexpr int kWatchEventBroken = 2;
 constexpr int kWatchStopTimeoutMs = 1000;
+constexpr auto kRingSlotsReconcileInterval = std::chrono::minutes(10);
 
 // 晋升超时兜底（§16.15.8 liveness backstop）：primary 死亡持续超过该
 // 时长后，本机可越过 standby 优先级直接 CAS 接管。取值须显著大于正常
@@ -331,9 +331,6 @@ void CvmController::Stop() {
 
     running_.store(false);
 
-    CancelMastersWatchAndWait();
-    CancelRingSlotsWatchAndWait();
-
     if (masters_watch_state_) {
         std::lock_guard<std::mutex> lock(masters_watch_state_->mutex);
         masters_watch_state_->cv.notify_all();
@@ -343,6 +340,16 @@ void CvmController::Stop() {
         ring_slots_watch_state_->cv.notify_all();
     }
 
+    {
+        std::lock_guard<std::mutex> lock(membership_mutex_);
+        membership_cv_.notify_all();
+    }
+    {
+        std::lock_guard<std::mutex> lock(leader_cv_mutex_);
+        leader_wake_ = true;
+    }
+    leader_cv_.notify_all();
+
     if (masters_watch_thread_.joinable()) {
         masters_watch_thread_.join();
     }
@@ -350,14 +357,8 @@ void CvmController::Stop() {
         ring_slots_watch_thread_.join();
     }
     if (membership_thread_.joinable()) {
-        membership_cv_.notify_all();
         membership_thread_.join();
     }
-    {
-        std::lock_guard<std::mutex> lock(leader_cv_mutex_);
-        leader_wake_ = true;
-    }
-    leader_cv_.notify_all();
     if (leader_thread_.joinable()) {
         leader_thread_.join();
     }
@@ -381,14 +382,6 @@ void CvmController::Stop() {
               << ", lease_id=" << lease_id_.load();
 }
 
-void CvmController::CancelMastersWatchAndWait() {
-    if (masters_watch_armed_.exchange(false)) {
-        (void)EtcdViewStore::CancelWatchMasters(config_.cluster_namespace);
-        (void)EtcdViewStore::WaitWatchMastersStopped(config_.cluster_namespace,
-                                                     kWatchStopTimeoutMs);
-    }
-}
-
 void CvmController::MastersWatchLoop() {
     while (running_.load()) {
         {
@@ -407,7 +400,6 @@ void CvmController::MastersWatchLoop() {
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
-        masters_watch_armed_.store(true);
 
         // Go 侧 watch 是持久 watch（一次注册，持续派发事件），普通事件后
         // 不会自动注销；仅在真正断开（broken）时才需要重新 arm。因此用内层
@@ -440,74 +432,111 @@ void CvmController::MastersWatchLoop() {
             NotifySlotsChanged();
 
             if (broken) {
-                // watch 已断开（goroutine 已自清理并退出），退出内层循环
-                // 重新 arm；普通事件则继续等待下一个事件。
+                // 清理已断开的 watch 后重新注册。
                 break;
             }
         }
-    }
-}
-
-void CvmController::CancelRingSlotsWatchAndWait() {
-    if (ring_slots_watch_armed_.exchange(false)) {
-        (void)EtcdViewStore::CancelWatchRingSlots(config_.cluster_namespace);
-        (void)EtcdViewStore::WaitWatchRingSlotsStopped(
-            config_.cluster_namespace, kWatchStopTimeoutMs);
+        (void)EtcdViewStore::StopWatchMasters(config_.cluster_namespace,
+                                             kWatchStopTimeoutMs);
     }
 }
 
 void CvmController::RingSlotsWatchLoop() {
     while (running_.load()) {
+        if (!RefreshRingSlotsCache()) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            continue;
+        }
+        if (!running_.load()) {
+            break;
+        }
+        ReconcileRole();
+        NotifySlotsChanged();
+        NotifyRebalanceControlChanged();
         {
             std::lock_guard<std::mutex> lock(ring_slots_watch_state_->mutex);
             ring_slots_watch_state_->dirty = false;
             ring_slots_watch_state_->broken = false;
         }
-
-        // start_revision=0 → 只关注未来的 owner 切换（晋升 CAS / reshard
-        // 状态翻转）。初始状态由 Start 时的 RefreshRingSlotsCache 建立。
-        ErrorCode err = EtcdViewStore::WatchRingSlots(
-            config_.cluster_namespace, /*start_revision=*/0,
-            ring_slots_watch_state_.get(), &CvmController::WatchCallback);
+        const auto err = EtcdViewStore::WatchRingSlots(
+            config_.cluster_namespace, GetCachedRingSlotsRevision() + 1, this,
+            &CvmController::RingSlotWatchCallback);
         if (err != ErrorCode::OK) {
-            LOG(WARNING) << "CvmController arm ring_slots watch failed: "
-                         << err;
             std::this_thread::sleep_for(std::chrono::seconds(1));
             continue;
         }
-        ring_slots_watch_armed_.store(true);
-
-        // 与 MastersWatchLoop 同构：持久 watch 普通事件不注销，仅 broken
-        //（goroutine 已自清理退出）才退出内层循环重 arm，避免重复注册同
-        // 前缀触发 "already being watched" 刷屏。
+        // Rebuild from a fresh range snapshot even if the watch stays quiet
+        // or continuously delivers events. The next watch resumes after that
+        // snapshot, and a failed snapshot leaves the previous cache in place.
+        const auto reconcile_at =
+            std::chrono::steady_clock::now() + kRingSlotsReconcileInterval;
         while (running_.load()) {
-            std::unique_lock<std::mutex> lock(
-                ring_slots_watch_state_->mutex);
-            ring_slots_watch_state_->cv.wait(lock, [this] {
+            std::unique_lock<std::mutex> lock(ring_slots_watch_state_->mutex);
+            ring_slots_watch_state_->cv.wait_until(lock, reconcile_at, [this] {
                 return ring_slots_watch_state_->dirty || !running_.load();
             });
-            if (!running_.load()) {
+            if (!running_.load() || ring_slots_watch_state_->broken ||
+                std::chrono::steady_clock::now() >= reconcile_at) {
                 break;
             }
-
-            const bool broken = ring_slots_watch_state_->broken;
             ring_slots_watch_state_->dirty = false;
-            ring_slots_watch_state_->broken = false;
             lock.unlock();
-
-            // owner 切换 → 全量重拉缓存（G <= 16384 条，量级安全）。
-            // 幽灵写防护（§16.14.6）：本 refresh 让本机「不再是 owner」的
-            // 判定即时生效。
-            RefreshRingSlotsCache();
             ReconcileRole();
             NotifySlotsChanged();
             NotifyRebalanceControlChanged();
+        }
+        (void)EtcdViewStore::StopWatchRingSlots(config_.cluster_namespace,
+                                               kWatchStopTimeoutMs);
+    }
+}
 
-            if (broken) {
-                break;
+void CvmController::RingSlotWatchCallback(void* ctx, const char* key,
+                                          size_t key_size, const char* value,
+                                          size_t value_size, int event_type,
+                                          int64_t mod_revision) {
+    auto& self = *static_cast<CvmController*>(ctx);
+    if (event_type == 0 || event_type == 1) {
+        uint32_t rank = 0;
+        RingSlotAssign assignment;
+        if (mod_revision > 0 &&
+            ParseRankFromRingSlotKey(
+                std::string_view(key, key_size),
+                RingSlotAssignPrefix(self.config_.cluster_namespace), rank) &&
+            (event_type == 1 || (EtcdViewStore::DeserializeRingSlotAssign(
+                                     std::string(value, value_size),
+                                     assignment) == ErrorCode::OK &&
+                                 assignment.rank == rank))) {
+            {
+                std::lock_guard<std::mutex> lock(self.ring_slots_mutex_);
+                if (self.ring_slot_group_count_ == 0) {
+                    WatchCallback(self.ring_slots_watch_state_.get(), nullptr,
+                                  0, nullptr, 0, kWatchEventBroken,
+                                  mod_revision);
+                    return;
+                }
+                if (mod_revision <= self.ring_snapshot_revision_ ||
+                    mod_revision < self.ring_slots_revision_) {
+                    return;
+                }
+                if (event_type == 1) {
+                    self.ring_slots_cache_.erase(rank);
+                } else {
+                    assignment.mod_revision = mod_revision;
+                    self.ring_slots_cache_.insert_or_assign(
+                        rank, std::move(assignment));
+                    self.ring_slots_model_seen_.store(
+                        true, std::memory_order_relaxed);
+                }
+                self.ring_slots_revision_ = mod_revision;
+                ++self.ring_slots_generation_;
             }
+            WatchCallback(self.ring_slots_watch_state_.get(), key, key_size,
+                          value, value_size, event_type, mod_revision);
+            return;
         }
     }
+    WatchCallback(self.ring_slots_watch_state_.get(), nullptr, 0, nullptr, 0,
+                  kWatchEventBroken, mod_revision);
 }
 
 bool CvmController::RefreshRingSlotsCache() {
@@ -515,7 +544,7 @@ bool CvmController::RefreshRingSlotsCache() {
     // 旧值 G' 也只是短暂用旧段界，下一轮兜底刷新收敛。
     // 模型已启用（曾 seen）但本轮 refresh 失败：数据面正在用旧视图服务，
     // 是幽灵写风险的直接前置信号——节流 WARNING（30s 一条，防 etcd 持续
-    // 抖动时 MembershipLoop 5s 周期刷屏）。
+    // 抖动时 watch 重连反复刷新导致刷屏）。
     const auto warn_stale_if_seen = [this] {
         if (!ring_slots_model_seen_.load(std::memory_order_relaxed)) {
             return;  // 旧集群（从未 seen）：Load 失败属预期，不告警
@@ -561,9 +590,6 @@ bool CvmController::RefreshRingSlotsCache() {
         return false;
     }
     uint32_t group_count = meta.slot_group_count;
-    if (group_count == 0) {
-        group_count = 1;  // 防御：G=0 非法，按退化单主处理
-    }
     if (group_count > SlotCount()) {
         LOG(ERROR) << "CvmController invalid ring metadata: groups="
                    << group_count << ", slot_count=" << SlotCount()
@@ -641,12 +667,19 @@ bool CvmController::RefreshRingSlotsCache() {
     // 与 assigns 视图一致；Load 失败路径在上方提前 return，旧值随旧缓存一并
     // 保留（宁可旧，不可无——与 G/ranks 的失败语义对齐）。
     ring_slots_revision_ = version;
+    ring_snapshot_revision_ = version;
+    ++ring_slots_generation_;
     return true;
 }
 
 int64_t CvmController::GetCachedRingSlotsRevision() {
     std::lock_guard<std::mutex> lock(ring_slots_mutex_);
     return ring_slots_revision_;
+}
+
+uint64_t CvmController::GetCachedRingSlotsGeneration() {
+    std::lock_guard<std::mutex> lock(ring_slots_mutex_);
+    return ring_slots_generation_;
 }
 
 bool CvmController::GetCachedRingSlotAssign(uint32_t rank,
@@ -980,15 +1013,8 @@ ErrorCode CvmController::ReportRankReady(uint32_t rank, uint64_t epoch,
     if (IsSelfFenced()) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
     }
-    const auto assignment_key =
-        RingSlotAssignKey(config_.cluster_namespace, rank);
-    std::string raw;
-    EtcdRevisionId mod = 0, read = 0;
     RingSlotAssign assign;
-    if (EtcdHelper::GetRevisioned(assignment_key, false, raw, mod, read) !=
-            ErrorCode::OK ||
-        EtcdViewStore::DeserializeRingSlotAssign(raw, assign) !=
-            ErrorCode::OK ||
+    if (!GetCachedRingSlotAssign(rank, assign) || assign.mod_revision <= 0 ||
         assign.epoch != epoch ||
         assign.state != static_cast<int32_t>(SlotState::kMigrating) ||
         (assign.migrating_to_id.empty()
@@ -997,7 +1023,8 @@ ErrorCode CvmController::ReportRankReady(uint32_t rank, uint64_t epoch,
         return ErrorCode::STALE_ROUTE;
     }
     const auto key = RankReadyKey(config_.cluster_namespace, rank);
-    const auto value = config_.master_id + "|" + std::to_string(mod) + "|" +
+    const auto value = config_.master_id + "|" +
+                       std::to_string(assign.mod_revision) + "|" +
                        std::to_string(registration_revision_.load()) +
                        (history_lost ? "|cold" : "");
     const auto lease = lease_id_.load();
@@ -1010,6 +1037,7 @@ ErrorCode CvmController::ReportRankReady(uint32_t rank, uint64_t epoch,
         key.data(), key.size(), value.data(), value.size(), lease);
     if (err == ErrorCode::OK) {
         reported_rank_ready_.insert_or_assign(rank, value);
+        leader_inputs_generation_.fetch_add(1);
         NotifyRebalanceControlChanged();
     }
     return err;
@@ -1036,11 +1064,9 @@ bool CvmController::ReconcileAssignments(
     }
     const auto& ns = config_.cluster_namespace;
     const auto now = std::chrono::steady_clock::now();
-    RingMeta meta;
-    ViewVersionId revision = 0;
-    const auto meta_err = EtcdViewStore::LoadClusterMeta(ns, meta, revision);
-    if (meta_err == ErrorCode::ETCD_KEY_NOT_EXIST ||
-        (meta_err == ErrorCode::OK && meta.slot_group_count == 0)) {
+    auto view = BuildRingSlotsView();
+    auto group_count = view.group_count();
+    if (group_count == 0) {
         std::vector<std::pair<std::string, EtcdRevisionId>> identities;
         for (const auto& m : members) {
             identities.emplace_back(m.master_id, m.create_revision);
@@ -1055,20 +1081,19 @@ bool CvmController::ReconcileAssignments(
         const auto groups = ResolvePartitionCountPolicy(
             config_.submaster_count, config_.expected_submaster_count,
             members.size(), SlotCount());
-        meta = RingMeta{groups, groups, SlotCount()};
         if (groups != config_.submaster_count) {
             LOG(WARNING) << "Bootstrapping slot_group_count=" << groups
                          << " from submaster_count=" << config_.submaster_count
                          << " and " << members.size() << " live submasters";
         }
-        if (EtcdViewStore::SaveClusterMeta(ns, meta, fence) != ErrorCode::OK) {
+        const RingMeta meta{groups, groups, SlotCount()};
+        if (EtcdViewStore::SaveClusterMeta(ns, meta, fence) != ErrorCode::OK ||
+            !RefreshRingSlotsCache()) {
             return false;
         }
-    } else if (meta_err != ErrorCode::OK || meta.slot_count != SlotCount() ||
-               meta.slot_group_count > SlotCount()) {
-        return false;
+        view = BuildRingSlotsView();
+        group_count = view.group_count();
     }
-    const auto group_count = meta.slot_group_count;
     if (members.size() > group_count &&
         members.size() != last_over_capacity_members_) {
         LOG(WARNING)
@@ -1077,11 +1102,7 @@ bool CvmController::ReconcileAssignments(
     }
     last_over_capacity_members_ = members.size();
 
-    std::vector<RingSlotAssign> assignments;
-    if (EtcdViewStore::LoadAllRingSlotAssigns(ns, assignments, revision) !=
-        ErrorCode::OK) {
-        return false;
-    }
+    const auto& assignments = view.assigns();
     std::map<std::string, EtcdRevisionId> live;
     std::map<std::string, std::string> addresses;
     std::map<std::string, size_t> owner_load;
@@ -1147,20 +1168,20 @@ bool CvmController::ReconcileAssignments(
     }
 
     if (!oplog_fences_initialized_) {
+        std::map<uint32_t, std::string> fences;
+        if (EtcdViewStore::LoadRankOpLogFences(ns, fences) != ErrorCode::OK) {
+            return false;
+        }
         for (const auto& a : assignments) {
-            std::string raw;
-            EtcdRevisionId rev = 0;
-            const auto key = RankOpLogFenceKey(ns, a.rank);
-            const auto err = EtcdHelper::Get(key.data(), key.size(), raw, rev);
-            if (err == ErrorCode::OK) {
+            const auto current = fences.find(a.rank);
+            if (current != fences.end() &&
+                current->second == RankOpLogFenceValue(a.primary_id, a.epoch)) {
                 continue;
             }
             RingSlotAssign persisted;
-            if (err != ErrorCode::ETCD_KEY_NOT_EXIST ||
-                EtcdViewStore::CASSwitchRingSlotOwner(
-                    ns, a.rank, a.epoch, a.primary_id,
-                    static_cast<SlotState>(a.state), a.migrating_to_id,
-                    persisted, nullptr, fence,
+            if (EtcdViewStore::CASSwitchRingSlotOwner(
+                    ns, a, a.primary_id, static_cast<SlotState>(a.state),
+                    a.migrating_to_id, persisted, nullptr, fence,
                     a.recovery_source_id) != ErrorCode::OK) {
                 return changed;
             }
@@ -1168,14 +1189,9 @@ bool CvmController::ReconcileAssignments(
         }
         oplog_fences_initialized_ = true;
     }
-    std::set<uint32_t> migrating_ranks;
-    std::vector<ReshardIntent> intents;
-    if (EtcdViewStore::LoadAllReshardIntents(ns, intents, revision) !=
-        ErrorCode::OK) {
-        return false;
-    }
-    for (const auto& intent : intents) {
-        migrating_ranks.insert(intent.rank);
+    std::set<uint32_t> reshard_ranks;
+    for (const auto& intent : leader_intents_) {
+        reshard_ranks.insert(intent.rank);
     }
     enum class Readiness { kPending, kReady, kHistoryLost };
     const auto ready = [&](const RingSlotAssign& a, const std::string& id) {
@@ -1183,21 +1199,13 @@ bool CvmController::ReconcileAssignments(
         if (term == live.end()) {
             return Readiness::kPending;
         }
-        std::string value;
-        EtcdRevisionId rev = 0;
-        const auto ready_key = RankReadyKey(ns, a.rank);
-        if (EtcdHelper::Get(ready_key.data(), ready_key.size(), value, rev) !=
-            ErrorCode::OK) {
+        const auto report = leader_readiness_.find(a.rank);
+        if (report == leader_readiness_.end() || a.mod_revision <= 0) {
             return Readiness::kPending;
         }
-        std::string raw;
-        EtcdRevisionId mod = 0, read = 0;
-        if (EtcdHelper::GetRevisioned(RingSlotAssignKey(ns, a.rank), false, raw,
-                                      mod, read) != ErrorCode::OK) {
-            return Readiness::kPending;
-        }
-        const auto expected =
-            id + "|" + std::to_string(mod) + "|" + std::to_string(term->second);
+        const auto& value = report->second;
+        const auto expected = id + "|" + std::to_string(a.mod_revision) + "|" +
+                              std::to_string(term->second);
         if (value == expected) {
             return Readiness::kReady;
         }
@@ -1217,17 +1225,24 @@ bool CvmController::ReconcileAssignments(
                 continue;
             }
             std::string next;
-            if (elapsed < kDeadPrimaryTakeoverTimeout) {
-                for (const auto& id : a.standby_ids) {
-                    if (live.count(id) &&
-                        (!config_.enable_partition_oplog ||
-                         StandbyNearDurable(ns, a.rank, id, 8))) {
-                        next = id;
-                        break;
-                    }
+            const bool window_expired = elapsed >= kDeadPrimaryTakeoverTimeout;
+            bool has_live_standby = false;
+            for (const auto& id : a.standby_ids) {
+                if (!live.count(id)) {
+                    continue;
+                }
+                has_live_standby = true;
+                if (!config_.enable_partition_oplog ||
+                    StandbyNearDurable(ns, a.rank, id,
+                                       config_.standby_max_lag_batches)) {
+                    next = id;
+                    break;
                 }
             }
             if (next.empty()) {
+                if (!CanStartColdTakeover(has_live_standby, window_expired)) {
+                    continue;
+                }
                 const auto least =
                     std::min_element(members.begin(), members.end(),
                                      [&](const auto& l, const auto& r) {
@@ -1238,10 +1253,10 @@ bool CvmController::ReconcileAssignments(
             }
             auto backups = standby_for(a.rank, next);
             if (EtcdViewStore::CASSwitchRingSlotOwner(
-                    ns, a.rank, a.epoch, next, SlotState::kMigrating, {},
-                    result, &backups, fence, a.primary_id,
-                    true) == ErrorCode::OK) {
+                    ns, a, next, SlotState::kMigrating, {}, result, &backups,
+                    fence, a.primary_id, true) == ErrorCode::OK) {
                 ++owner_load[next];
+                leader_inputs_generation_.fetch_add(1);
                 dead_primary_since_.erase(since);
                 next_snapshot_check_[a.rank] = now;
                 changed = true;
@@ -1257,7 +1272,7 @@ bool CvmController::ReconcileAssignments(
                      StandbyNearDurable(ns, a.rank, a.migrating_to_id, 0))) {
                     auto backups = standby_for(a.rank, a.migrating_to_id);
                     if (EtcdViewStore::CASSwitchRingSlotOwner(
-                            ns, a.rank, a.epoch, a.migrating_to_id,
+                            ns, a, a.migrating_to_id,
                             installed ? SlotState::kStable
                                       : SlotState::kMigrating,
                             installed ? std::string{} : a.migrating_to_id,
@@ -1270,11 +1285,11 @@ bool CvmController::ReconcileAssignments(
             } else {
                 const auto status = ready(a, a.primary_id);
                 if (status == Readiness::kReady) {
-                    changed = EtcdViewStore::CASSwitchRingSlotOwner(
-                                  ns, a.rank, a.epoch, a.primary_id,
-                                  SlotState::kStable, {}, result, nullptr,
-                                  fence, {}, true) == ErrorCode::OK ||
-                              changed;
+                    changed =
+                        EtcdViewStore::CASSwitchRingSlotOwner(
+                            ns, a, a.primary_id, SlotState::kStable, {}, result,
+                            nullptr, fence, {}, true) == ErrorCode::OK ||
+                        changed;
                 } else if (status == Readiness::kHistoryLost) {
                     const auto key = BuildDurablePrefixKey(
                         ns, PartitionOpLogSourceId(a.rank));
@@ -1285,16 +1300,24 @@ bool CvmController::ReconcileAssignments(
                                         revision) == ErrorCode::OK &&
                         DecodeDurablePrefix(raw, &cursor) &&
                         EtcdViewStore::CASSwitchRingSlotOwner(
-                            ns, a.rank, a.epoch, a.primary_id,
-                            SlotState::kMigrating, {}, result, nullptr, fence,
-                            a.recovery_source_id, true,
+                            ns, a, a.primary_id, SlotState::kMigrating, {},
+                            result, nullptr, fence, a.recovery_source_id, true,
                             &raw) == ErrorCode::OK) {
+                        std::string estimate;
+                        const auto estimate_key =
+                            RankObjectEstimateKey(ns, a.rank);
+                        if (EtcdHelper::Get(estimate_key.data(),
+                                            estimate_key.size(), estimate,
+                                            revision) != ErrorCode::OK) {
+                            estimate = "unavailable";
+                        }
                         LOG(ERROR)
                             << "Cold cache after missing partition history"
                             << " rank=" << a.rank << ", owner=" << a.primary_id
                             << ", old_epoch=" << a.epoch
                             << ", new_epoch=" << result.epoch
-                            << ", durable_batch=" << cursor.batch_id;
+                            << ", durable_batch=" << cursor.batch_id
+                            << ", estimated_lost_objects=" << estimate;
                         next_snapshot_check_[a.rank] = now;
                         changed = true;
                     }
@@ -1302,14 +1325,13 @@ bool CvmController::ReconcileAssignments(
             }
             continue;
         }
-        if (!migrating_ranks.count(a.rank)) {
+        if (a.migrating_to_id.empty() && !reshard_ranks.count(a.rank)) {
             auto backups = standby_for(a.rank, a.primary_id);
             if (backups != a.standby_ids) {
-                changed =
-                    EtcdViewStore::CASSwitchRingSlotOwner(
-                        ns, a.rank, a.epoch, a.primary_id, SlotState::kStable,
-                        {}, result, &backups, fence) == ErrorCode::OK ||
-                    changed;
+                changed = EtcdViewStore::CASSwitchRingSlotOwner(
+                              ns, a, a.primary_id, SlotState::kStable, {},
+                              result, &backups, fence) == ErrorCode::OK ||
+                          changed;
             }
         }
     }
@@ -1341,16 +1363,97 @@ void CvmController::ReconcileRole() {
 }
 
 void CvmController::MembershipLoop() {
+    // Each producer still owns its existing key. Watch changes to the small
+    // control inputs so a leader can reload them once per change or reconnect.
+    const std::string keys[] = {RankReadyPrefix(config_.cluster_namespace),
+                                ReshardIntentPrefix(config_.cluster_namespace),
+                                RebalanceControlKey(config_.cluster_namespace)};
+    struct Subscription {
+        CvmController* controller{nullptr};
+        std::atomic<bool> broken{true};
+        bool armed{false};
+    };
+    Subscription subscriptions[3];
+    const auto callback = [](void* ctx, const char*, size_t, const char*,
+                             size_t, int event, int64_t) {
+        auto& subscription = *static_cast<Subscription*>(ctx);
+        if (event == kWatchEventBroken) {
+            subscription.broken.store(true);
+        }
+        subscription.controller->leader_inputs_generation_.fetch_add(1);
+        if (subscription.controller->IsLeader()) {
+            subscription.controller->NotifyRebalanceControlChanged();
+        }
+    };
+    for (auto& subscription : subscriptions) {
+        subscription.controller = this;
+    }
     while (running_.load()) {
         ReconcileRole();
-        // 周期全量兜底（§16.19.3 fail-safe）：watch 丢失事件时下一周期
-        // 收敛。G 条记录的 LoadAll，量级安全。
-        RefreshRingSlotsCache();
-
+        for (size_t i = 0; i < std::size(keys) && running_.load(); ++i) {
+            auto& subscription = subscriptions[i];
+            if (!subscription.broken.exchange(false)) {
+                continue;
+            }
+            const auto& key = keys[i];
+            if (subscription.armed) {
+                (void)EtcdHelper::StopWatchWithPrefix(key, kWatchStopTimeoutMs);
+                subscription.armed = false;
+                subscription.broken.store(false);
+            }
+            if (EtcdHelper::WatchWithPrefixFromRevision(
+                    key.data(), key.size(), 0, &subscription, callback) !=
+                ErrorCode::OK) {
+                subscription.broken.store(true);
+                continue;
+            }
+            subscription.armed = true;
+            leader_inputs_generation_.fetch_add(1);
+            if (IsLeader()) {
+                NotifyRebalanceControlChanged();
+            }
+        }
         std::unique_lock<std::mutex> lock(membership_mutex_);
         membership_cv_.wait_for(lock, config_.sync_interval,
                                 [this] { return !running_.load(); });
     }
+    for (size_t i = 0; i < std::size(keys); ++i) {
+        if (subscriptions[i].armed) {
+            (void)EtcdHelper::StopWatchWithPrefix(keys[i], kWatchStopTimeoutMs);
+        }
+    }
+}
+
+bool CvmController::RefreshLeaderInputs() {
+    const auto generation = leader_inputs_generation_.load();
+    const auto now = std::chrono::steady_clock::now();
+    if (generation == applied_leader_inputs_generation_ &&
+        now < next_leader_inputs_refresh_) {
+        return true;
+    }
+    const auto& ns = config_.cluster_namespace;
+    ViewVersionId revision = 0;
+    RebalanceControl control;
+    std::string raw;
+    std::vector<ReshardIntent> intents;
+    std::map<uint32_t, std::string> readiness;
+    const auto control_err =
+        EtcdViewStore::LoadRebalanceControl(ns, control, raw);
+    if ((control_err != ErrorCode::OK &&
+         control_err != ErrorCode::ETCD_KEY_NOT_EXIST) ||
+        EtcdViewStore::LoadAllReshardIntents(ns, intents, revision) !=
+            ErrorCode::OK ||
+        EtcdViewStore::LoadRankReadiness(ns, readiness) != ErrorCode::OK) {
+        return false;
+    }
+    leader_control_ = std::move(control);
+    leader_control_raw_ = std::move(raw);
+    leader_control_absent_ = control_err == ErrorCode::ETCD_KEY_NOT_EXIST;
+    leader_intents_ = std::move(intents);
+    leader_readiness_ = std::move(readiness);
+    applied_leader_inputs_generation_ = generation;
+    next_leader_inputs_refresh_ = now + config_.sync_interval;
+    return true;
 }
 
 std::string CvmController::GetLeaderId() const {
@@ -1521,6 +1624,10 @@ bool CvmController::RefreshLeadership(
         dead_primary_since_.clear();
         rebalance_requested_ = true;
         oplog_fences_initialized_ = false;
+        route_table_checked_ = false;
+        leader_inputs_generation_.fetch_add(1);
+        // On an existing ring, wait for an authoritative image in the new term.
+        leader_ring_refresh_pending_ = GetCachedSlotGroupCount() != 0;
         LOG(INFO) << "CvmController became leader: master_id="
                   << config_.master_id << ", term=" << leader_rev;
     } else if (!now_leader && was_leader) {
@@ -1577,21 +1684,8 @@ void CvmController::TryRebalance(
         return;
     }
     const auto& ns = config_.cluster_namespace;
-    RebalanceControl control;
-    std::string control_raw;
-    const auto control_err =
-        EtcdViewStore::LoadRebalanceControl(ns, control, control_raw);
-    if (control_err != ErrorCode::OK &&
-        control_err != ErrorCode::ETCD_KEY_NOT_EXIST) {
-        return;
-    }
-    std::vector<ReshardIntent> intents;
-    ViewVersionId revision = 0;
-    if (EtcdViewStore::LoadAllReshardIntents(ns, intents, revision) !=
-        ErrorCode::OK) {
-        return;
-    }
-
+    const auto& control = leader_control_;
+    const auto& intents = leader_intents_;
     const auto now = std::chrono::steady_clock::now();
     std::set<std::pair<std::string, EtcdRevisionId>> live;
     for (const auto& m : members) {
@@ -1606,25 +1700,46 @@ void CvmController::TryRebalance(
 
     std::set<uint32_t> inflight;
     std::set<std::string> receiving;
+    bool recovering = false;
+    for (const auto& assignment : view.assigns()) {
+        // Takeover stages the new owner without a migration target. Only
+        // planned moves reserve the rebalance budget and a receiver slot.
+        if (!assignment.migrating_to_id.empty()) {
+            inflight.insert(assignment.rank);
+            receiving.insert(assignment.migrating_to_id);
+        } else if (assignment.state ==
+                   static_cast<int32_t>(SlotState::kMigrating)) {
+            recovering = true;
+        }
+    }
+    const auto find_rank = [&](uint32_t rank) -> const RingSlotAssign* {
+        const auto& assignments = view.assigns();
+        const auto it =
+            std::lower_bound(assignments.begin(), assignments.end(), rank,
+                             [](const auto& assignment, uint32_t id) {
+                                 return assignment.rank < id;
+                             });
+        return it != assignments.end() && it->rank == rank ? &*it : nullptr;
+    };
     for (const auto& intent : intents) {
         inflight.insert(intent.rank);
         receiving.insert(intent.target_primary_id);
         const auto since =
             rebalance_inflight_.try_emplace(intent.rank, now).first;
-        RingSlotAssign current;
-        if (EtcdViewStore::LoadRingSlotAssign(ns, intent.rank, current,
-                                              revision) != ErrorCode::OK) {
+        const auto* assignment = find_rank(intent.rank);
+        if (!assignment) {
             continue;
         }
+        const auto& current = *assignment;
         if (current.primary_id == intent.target_primary_id &&
             current.migrating_to_id == current.primary_id &&
             (!IsMemberAlive(members, intent.source_primary_id) ||
              now - since->second > kRebalanceInflightTimeout)) {
             RingSlotAssign adoption;
             if (EtcdViewStore::CASSwitchRingSlotOwner(
-                    ns, current.rank, current.epoch, current.primary_id,
-                    SlotState::kMigrating, std::string{}, adoption, nullptr,
-                    fence, intent.source_primary_id, true) == ErrorCode::OK) {
+                    ns, current, current.primary_id, SlotState::kMigrating,
+                    std::string{}, adoption, nullptr, fence,
+                    intent.source_primary_id, true) == ErrorCode::OK) {
                 LOG(WARNING) << "Recovering interrupted post-cutover migration "
                              << "from the partition OpLog, rank=" << current.rank;
             }
@@ -1638,9 +1753,8 @@ void CvmController::TryRebalance(
         if (failed) {
             RingSlotAssign rollback;
             if (EtcdViewStore::CASSwitchRingSlotOwner(
-                    ns, current.rank, current.epoch, current.primary_id,
-                    SlotState::kStable, {}, rollback, nullptr, fence, {},
-                    true) == ErrorCode::OK) {
+                    ns, current, current.primary_id, SlotState::kStable, {},
+                    rollback, nullptr, fence, {}, true) == ErrorCode::OK) {
                 auto& failures = rebalance_failures_[intent.rank];
                 failures.push_back(now);
                 std::erase_if(failures, [&](const auto& failure) {
@@ -1660,14 +1774,15 @@ void CvmController::TryRebalance(
                     backups.push_back(target);
                 }
                 (void)EtcdViewStore::CASSwitchRingSlotOwner(
-                    ns, current.rank, current.epoch, current.primary_id,
-                    SlotState::kStable, target, updated, &backups, fence);
+                    ns, current, current.primary_id, SlotState::kStable, target,
+                    updated, &backups, fence);
             } else if ((!config_.enable_partition_oplog ||
-                        StandbyNearDurable(ns, current.rank, target, 8)) &&
+                        StandbyNearDurable(ns, current.rank, target,
+                                           config_.standby_max_lag_batches)) &&
                        ReceiverMountReady(ns, current.primary_id, target)) {
                 (void)EtcdViewStore::CASSwitchRingSlotOwner(
-                    ns, current.rank, current.epoch, current.primary_id,
-                    SlotState::kMigrating, target, updated, nullptr, fence);
+                    ns, current, current.primary_id, SlotState::kMigrating,
+                    target, updated, nullptr, fence);
             }
         }
     }
@@ -1692,8 +1807,15 @@ void CvmController::TryRebalance(
                 });
         }
         std::string detail;
-        const auto err = StartRankMigration(request.rank, request.target_id,
-                                            request.force, detail);
+        const auto* assignment = find_rank(request.rank);
+        if (assignment &&
+            assignment->state == static_cast<int32_t>(SlotState::kMigrating)) {
+            return false;
+        }
+        const auto err = assignment ? StartRankMigration(*assignment, members,
+                                                         request.target_id,
+                                                         request.force, detail)
+                                    : ErrorCode::ETCD_KEY_NOT_EXIST;
         if (err == ErrorCode::OK && detail != "target already owns this rank") {
             inflight.insert(request.rank);
             receiving.insert(request.target_id);
@@ -1709,8 +1831,8 @@ void CvmController::TryRebalance(
     });
     if (next.manual_queue.size() != control.manual_queue.size()) {
         (void)EtcdViewStore::CASRebalanceControl(
-            ns, next, control_raw, control_err == ErrorCode::ETCD_KEY_NOT_EXIST,
-            &fence);
+            ns, next, leader_control_raw_, leader_control_absent_, &fence);
+        leader_inputs_generation_.fetch_add(1);
     }
 
     if (control.paused || !rebalance_requested_ ||
@@ -1747,20 +1869,19 @@ void CvmController::TryRebalance(
     if (input.eligible_receivers.empty()) {
         return;
     }
-    for (auto& a : input.assigns) {
-        if (a.state == static_cast<int32_t>(SlotState::kMigrating)) {
-            input.pinned_ranks.insert(a.rank);
-            a.state = static_cast<int32_t>(SlotState::kStable);
-        }
-    }
     const auto move = PlanRebalanceStep(input);
     if (!move) {
-        rebalance_requested_ = awaiting_member || !inflight.empty();
+        rebalance_requested_ =
+            awaiting_member || !inflight.empty() || recovering;
         return;
     }
     std::string detail;
-    const auto err =
-        StartRankMigration(move->rank, move->receiver_id, false, detail);
+    const auto* assignment = find_rank(move->rank);
+    if (!assignment) {
+        return;
+    }
+    const auto err = StartRankMigration(*assignment, members, move->receiver_id,
+                                        false, detail);
     if (err != ErrorCode::OK) {
         rebalance_failures_[move->rank].push_back(now);
         LOG(WARNING) << "Cannot start rebalance rank=" << move->rank
@@ -1768,27 +1889,14 @@ void CvmController::TryRebalance(
     }
 }
 
-ErrorCode CvmController::StartRankMigration(uint32_t rank,
-                                            const std::string& target_id,
-                                            bool force, std::string& detail) {
+ErrorCode CvmController::StartRankMigration(
+    const RingSlotAssign& assign,
+    const std::vector<MasterRegistration>& members,
+    const std::string& target_id, bool force, std::string& detail) {
     detail.clear();
-    if (target_id.empty()) {
-        detail = "missing target";
+    if (target_id.empty() || assign.mod_revision <= 0) {
+        detail = "missing target or assignment revision";
         return ErrorCode::INVALID_PARAMS;
-    }
-    const uint32_t group_count = GetCachedSlotGroupCount();
-    if (group_count == 0 || rank >= group_count) {
-        detail = "rank out of range";
-        return ErrorCode::INVALID_PARAMS;
-    }
-    RingSlotAssign assign;
-    ViewVersionId version = 0;
-    ErrorCode err = EtcdViewStore::LoadRingSlotAssign(
-        config_.cluster_namespace, rank, assign, version);
-    if (err != ErrorCode::OK) {
-        detail = err == ErrorCode::ETCD_KEY_NOT_EXIST ? "rank not assigned"
-                                                      : "etcd unavailable";
-        return err;
     }
     if (assign.primary_id == target_id) {
         detail = "target already owns this rank";
@@ -1801,11 +1909,6 @@ ErrorCode CvmController::StartRankMigration(uint32_t rank,
         }
         detail = "another migration in progress on this rank";
         return ErrorCode::ETCD_TRANSACTION_FAIL;
-    }
-    std::vector<MasterRegistration> members;
-    if (!LoadRankedMembers(members)) {
-        detail = "etcd unavailable";
-        return ErrorCode::ETCD_OPERATION_ERROR;
     }
     if (!IsMemberAlive(members, target_id)) {
         detail = "target not a live master";
@@ -1831,10 +1934,11 @@ ErrorCode CvmController::StartRankMigration(uint32_t rank,
         }
     }
 
-    const ReshardIntent intent{rank, assign.primary_id, target_id};
-    err = EtcdViewStore::CreateReshardIntent(config_.cluster_namespace, intent,
-                                             WriteFence());
+    const ReshardIntent intent{assign.rank, assign.primary_id, target_id};
+    const auto err = EtcdViewStore::CreateReshardIntent(
+        config_.cluster_namespace, intent, WriteFence(), assign.mod_revision);
     if (err == ErrorCode::OK) {
+        leader_inputs_generation_.fetch_add(1);
         detail = "migration queued";
     } else {
         detail = "could not persist migration intent";
@@ -1995,7 +2099,7 @@ void CvmController::LeaderTick(
     // A minority can retain an etcd lease while other submasters have a
     // bounded static-write window. Wait for that window to close before
     // accepting new assignments from a minority.
-    if (config_.allow_static_writes && BuildRingSlotsView().active() &&
+    if (config_.allow_static_writes && HasCachedRingSlotAssigns() &&
         members.size() < ControlQuorum(members)) {
         const auto now = std::chrono::steady_clock::now();
         if (minority_since_ == std::chrono::steady_clock::time_point{}) {
@@ -2008,11 +2112,26 @@ void CvmController::LeaderTick(
     } else {
         minority_since_ = {};
     }
-    if (ReconcileAssignments(members)) {
-        RefreshRingSlotsCache();
+    if (leader_ring_refresh_pending_) {
+        if (!RefreshRingSlotsCache()) {
+            return;
+        }
+        leader_ring_refresh_pending_ = false;
         ReconcileRole();
     }
-    (void)PublishRouteTableIfMissing(members);
+    if (!RefreshLeaderInputs()) {
+        return;
+    }
+    if (ReconcileAssignments(members)) {
+        leader_inputs_generation_.fetch_add(1);
+        // Resolve the new migration budget before the next scheduling tick.
+        leader_ring_refresh_pending_ = true;
+        return;
+    }
+    if (!route_table_checked_ &&
+        PublishRouteTableIfMissing(members) == ErrorCode::OK) {
+        route_table_checked_ = true;
+    }
     TryRebalance(members);
     ScheduleSnapshots(members);
 }
@@ -2072,16 +2191,15 @@ void CvmController::LeaderLoop() {
                 if (EtcdHelper::WatchKeyFromRevision(
                         predecessor, handle, revision + 1, &state, on_event) ==
                     ErrorCode::OK) {
-                    std::unique_lock<std::mutex> lock(state.mutex);
-                    while (running_.load() && !state.dirty && !IsSelfFenced()) {
-                        state.cv.wait_for(lock, kLeaderProbeInterval);
+                    {
+                        std::unique_lock<std::mutex> lock(state.mutex);
+                        while (running_.load() && !state.dirty &&
+                               !IsSelfFenced()) {
+                            state.cv.wait_for(lock, kLeaderProbeInterval);
+                        }
                     }
-                }
-                (void)EtcdHelper::CancelWatchWithPrefix(handle.data(),
-                                                        handle.size());
-                while (EtcdHelper::WaitWatchWithPrefixStopped(
-                           handle.data(), handle.size(), 1000) !=
-                       ErrorCode::OK) {
+                    (void)EtcdHelper::StopWatchWithPrefix(
+                        handle, kWatchStopTimeoutMs);
                 }
             }
         } else if (IsSelfFenced()) {

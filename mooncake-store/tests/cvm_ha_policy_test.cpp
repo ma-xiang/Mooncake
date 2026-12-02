@@ -67,11 +67,9 @@ TEST(CvmHaPolicyTest, RouteTableDropsOutOfRangeRanks) {
 }
 
 TEST(CvmHaPolicyTest, RouteTableMonotonicAcceptance) {
-    cvm::RouteTable t;
-    t.version = 5;
-    EXPECT_TRUE(cvm::ShouldAcceptRouteTable(4, t));
-    EXPECT_FALSE(cvm::ShouldAcceptRouteTable(5, t));
-    EXPECT_FALSE(cvm::ShouldAcceptRouteTable(6, t));
+    EXPECT_TRUE(cvm::ShouldAcceptRouteRevision(4, 5));
+    EXPECT_FALSE(cvm::ShouldAcceptRouteRevision(5, 5));
+    EXPECT_FALSE(cvm::ShouldAcceptRouteRevision(6, 5));
 }
 
 TEST(CvmHaPolicyTest, RebalanceMovesFromLargestDonorToNewMember) {
@@ -117,12 +115,27 @@ TEST(CvmHaPolicyTest, RebalanceSkipsPinnedRanks) {
     EXPECT_FALSE(cvm::PlanRebalanceStep(in).has_value());
 }
 
-TEST(CvmHaPolicyTest, RebalanceWaitsWhileAnyRankMigrating) {
+TEST(CvmHaPolicyTest, RebalanceCountsButSkipsMigratingRanks) {
     cvm::RebalanceInput in;
     in.members = {Member("a", 1), Member("c", 3)};
     in.assigns = {Assign(0, "a"), Assign(1, "a"), Assign(2, "a")};
-    in.assigns[1].state = static_cast<int32_t>(cvm::SlotState::kMigrating);
-    EXPECT_FALSE(cvm::PlanRebalanceStep(in).has_value());
+    in.assigns[0].state = static_cast<int32_t>(cvm::SlotState::kMigrating);
+    const auto move = cvm::PlanRebalanceStep(in);
+    ASSERT_TRUE(move.has_value());
+    EXPECT_EQ(move->rank, 1u);
+}
+
+TEST(CvmHaPolicyTest, ColdReclamationKeepsUnknownAndCurrentGenerations) {
+    EXPECT_FALSE(cvm::IsColdAllocation(0, 12));
+    EXPECT_TRUE(cvm::IsColdAllocation(11, 12));
+    EXPECT_FALSE(cvm::IsColdAllocation(12, 12));
+    EXPECT_FALSE(cvm::IsColdAllocation(13, 12));
+}
+
+TEST(CvmHaPolicyTest, ColdTakeoverWaitsForLiveStandby) {
+    EXPECT_FALSE(cvm::CanStartColdTakeover(true, false));
+    EXPECT_TRUE(cvm::CanStartColdTakeover(true, true));
+    EXPECT_TRUE(cvm::CanStartColdTakeover(false, false));
 }
 
 TEST(CvmHaPolicyTest, RebalanceOnlyTargetsEligibleReceivers) {

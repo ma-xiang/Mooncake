@@ -285,9 +285,8 @@ class EtcdHelper {
 
     /*
      * @brief Watch all keys with a given prefix from a specific etcd revision.
-     *        Callback includes `mod_revision` for precise resume.
-     *        (Implementation may pass max(event.ModRevision,
-     * watchResp.Header.Revision).)
+     *        By default a callback may receive the watch response revision.
+     *        Pass event_revision=true for the key's own modification revision.
      * @param callback_func: void cb(void* ctx, const char* key, size_t
      * key_size, const char* value, size_t value_size, int event_type, int64_t
      * mod_revision) event_type: 0=PUT, 1=DELETE, 2=WATCH_BROKEN (watch ended;
@@ -297,7 +296,8 @@ class EtcdHelper {
         const char* prefix, const size_t prefix_size,
         EtcdRevisionId start_revision, void* callback_context,
         void (*callback_func)(void*, const char*, size_t, const char*, size_t,
-                              int, int64_t));
+                              int, int64_t),
+        bool event_revision = false);
 
     /*
      * @brief Cancel watching a prefix.
@@ -325,6 +325,12 @@ class EtcdHelper {
     static ErrorCode WaitWatchWithPrefixStopped(const char* prefix,
                                                 const size_t prefix_size,
                                                 int timeout_ms);
+
+    // Cancels the watch and drains its callback before waiting up to
+    // timeout_ms for the Go goroutine. The callback context can be released
+    // after this call even on timeout. Call from outside the watch callback.
+    static ErrorCode StopWatchWithPrefix(const std::string& prefix,
+                                         int timeout_ms);
 
    private:
     // Variables that are used to ensure the etcd client

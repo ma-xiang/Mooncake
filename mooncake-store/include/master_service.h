@@ -308,7 +308,7 @@ class MasterService {
         const std::string& tenant_id, const std::string& key,
         uint64_t slice_length, uint64_t replica_num,
         const std::vector<std::string>& preferred_segments,
-        uint64_t allocation_token);
+        uint64_t allocation_token, uint64_t owner_epoch = 0);
 
     // Frees the keepalive entry (and the handles) for (tenant, key).
     // A non-zero token frees only the allocation it names, so a late free
@@ -2660,10 +2660,25 @@ class MasterService {
     struct InterMasterAllocation {
         uint64_t token{0};
         std::vector<Replica> replicas;
+        uint32_t rank{0};
+        uint64_t owner_epoch{0};
     };
     std::mutex inter_master_keepalive_mutex_;
     std::unordered_map<std::string, InterMasterAllocation>
         inter_master_keepalive_;
+    struct RetiredInterMasterAllocation {
+        InterMasterAllocation allocation;
+        uint64_t cold_epoch;
+        std::chrono::steady_clock::time_point reclaim_after;
+    };
+    std::vector<RetiredInterMasterAllocation> retired_inter_master_allocations_;
+    std::chrono::milliseconds ColdAllocationGrace() const;
+    void RetireColdAllocation(InterMasterAllocation allocation,
+                              uint64_t cold_epoch);
+    void ReclaimColdAllocations();
+    // Only the slot heartbeat advances the reclamation scan.
+    uint64_t last_cold_scan_generation_{0};
+    std::map<uint32_t, uint64_t> scanned_cold_epochs_;
 
     // Slot-owner side: scoped keys whose handles live on a peer submaster
     // (remote-allocated or migrated-in). Drives the broadcast-free on
@@ -3265,6 +3280,9 @@ class MasterService {
     // Owned by the ordered writer thread while the service is active.
     std::map<uint32_t, PartitionOpLogPending> partition_oplog_pending_;
     std::map<uint32_t, uint64_t> materialized_cvm_epochs_;
+    std::map<uint32_t,
+             std::pair<uint64_t, std::chrono::steady_clock::time_point>>
+        cold_install_after_;
     std::unique_ptr<SnapshotObjectStore> partition_snapshot_store_;
     ErrorCode PreparePartitionOpLogEntry(OpLogEntry& entry);
     ErrorCode WritePartitionOpLogBatch(const OpLogBatchRecord& batch,

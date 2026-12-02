@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -109,17 +110,13 @@ class EtcdViewStore {
         const std::string& cluster_namespace,
         std::vector<RingSlotAssign>& out, ViewVersionId& version);
 
-    // owner 切换（epoch CAS，仿 CASSwitchPartitionOwner，§16.14.5②）：
-    // expected_epoch 匹配当前值才写入 new_primary_id/new_state/
-    // migrating_to_id，epoch = expected + 1，完整新记录写回 out。
-    // new_standby_ids 为 nullptr 时保留现有 standby 列表；非 null 时整体
-    // 替换（用于 §16.14.7 死亡 standby 移除）。
-    // 失配返回 STALE_ROUTE（语义 = fencing 被拒，与分区路由 CAS 一致）。
+    // Compare the cached assignment's mod_revision inside the term-fenced
+    // transaction. The owner epoch advances on owner changes and cold resets.
     static ErrorCode CASSwitchRingSlotOwner(
-        const std::string& cluster_namespace, uint32_t rank,
-        uint64_t expected_epoch, const std::string& new_primary_id,
-        SlotState new_state, const std::string& migrating_to_id,
-        RingSlotAssign& out, const std::vector<std::string>* new_standby_ids,
+        const std::string& cluster_namespace, const RingSlotAssign& current,
+        const std::string& new_primary_id, SlotState new_state,
+        const std::string& migrating_to_id, RingSlotAssign& out,
+        const std::vector<std::string>* new_standby_ids,
         const CvmWriteFence& fence, const std::string& recovery_source_id = {},
         bool clear_intent = false,
         const std::string* cold_start_cursor = nullptr);
@@ -158,9 +155,8 @@ class EtcdViewStore {
     static ErrorCode WatchMasters(const std::string& cluster_namespace,
                                   ViewVersionId start_revision, void* ctx,
                                   WatchCallback cb);
-    static ErrorCode CancelWatchMasters(const std::string& cluster_namespace);
-    static ErrorCode WaitWatchMastersStopped(
-        const std::string& cluster_namespace, int timeout_ms);
+    static ErrorCode StopWatchMasters(const std::string& cluster_namespace,
+                                     int timeout_ms);
 
     // ---- RingSlot ownership watch（§16.19.4，P3）----
     // Watches the ring_slots prefix so owner switches (promotion CAS / reshard
@@ -172,10 +168,8 @@ class EtcdViewStore {
     static ErrorCode WatchRingSlots(const std::string& cluster_namespace,
                                    ViewVersionId start_revision, void* ctx,
                                    WatchCallback cb);
-    static ErrorCode CancelWatchRingSlots(
-        const std::string& cluster_namespace);
-    static ErrorCode WaitWatchRingSlotsStopped(
-        const std::string& cluster_namespace, int timeout_ms);
+    static ErrorCode StopWatchRingSlots(const std::string& cluster_namespace,
+                                     int timeout_ms);
 
     static ErrorCode SerializeRouteTable(const RouteTable& table,
                                          std::string& out);
@@ -218,7 +212,8 @@ class EtcdViewStore {
     // ETCD_TRANSACTION_FAIL——同 rank 并发发起仅一个成立，幂等重试读回即可）。
     static ErrorCode CreateReshardIntent(const std::string& cluster_namespace,
                                          const ReshardIntent& intent,
-                                         const CvmWriteFence& fence);
+                                         const CvmWriteFence& fence,
+                                         EtcdRevisionId assignment_revision);
 
     // 幂等删除（key 不存在视为 OK）：迁移完成 / 晋升覆盖 kMigrating 时清理
     // 残留意图（§16.15.4 / §16.16.7），防止把新 owner 误拉入多余迁移。
@@ -226,6 +221,10 @@ class EtcdViewStore {
                                           uint32_t rank);
 
     // 扫描全部 reshard 意图，按 key 排序返回（零填充 == rank 升序）。
+    static ErrorCode LoadRankOpLogFences(const std::string& cluster_namespace,
+                                         std::map<uint32_t, std::string>& out);
+    static ErrorCode LoadRankReadiness(const std::string& cluster_namespace,
+                                       std::map<uint32_t, std::string>& out);
     static ErrorCode LoadAllReshardIntents(
         const std::string& cluster_namespace,
         std::vector<ReshardIntent>& out, ViewVersionId& version);

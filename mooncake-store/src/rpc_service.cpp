@@ -2552,12 +2552,22 @@ WrappedMasterService::InterMasterAllocateReplicas(
     const std::string& tenant_id, const std::string& key, uint64_t slice_length,
     uint64_t replica_num, const std::vector<std::string>& preferred_segments,
     uint64_t allocation_token) {
+    return InterMasterAllocateReplicasForEpoch(tenant_id, key, slice_length,
+                                               replica_num, preferred_segments,
+                                               allocation_token, 0);
+}
+
+tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+WrappedMasterService::InterMasterAllocateReplicasForEpoch(
+    const std::string& tenant_id, const std::string& key, uint64_t slice_length,
+    uint64_t replica_num, const std::vector<std::string>& preferred_segments,
+    uint64_t allocation_token, uint64_t owner_epoch) {
     return execute_rpc(
         "InterMasterAllocateReplicas",
         [&] {
             return master_service_.InterMasterAllocateReplicas(
                 tenant_id, key, slice_length, replica_num, preferred_segments,
-                allocation_token);
+                allocation_token, owner_epoch);
         },
         [&](auto& timer) {
             timer.LogRequest("key=", key, ", slice_length=", slice_length,
@@ -2769,6 +2779,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterAckSlotImported,
         &WrappedMasterService::InterMasterAckSlotRangeImported,
         &WrappedMasterService::InterMasterAllocateReplicas,
+        &WrappedMasterService::InterMasterAllocateReplicasForEpoch,
         &WrappedMasterService::InterMasterBatchGetReplicaList,
         &WrappedMasterService::InterMasterExportSlot,
         &WrappedMasterService::InterMasterExportSlotBatch,

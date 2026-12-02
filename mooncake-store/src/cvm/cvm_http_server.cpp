@@ -718,12 +718,6 @@ std::string CvmHttpServer::PlanRebalance() const {
             input.host_of[member.master_id] = member.address.substr(0, port);
         }
     }
-    for (auto& assignment : input.assigns) {
-        if (assignment.state == static_cast<int32_t>(SlotState::kMigrating)) {
-            input.pinned_ranks.insert(assignment.rank);
-            assignment.state = static_cast<int32_t>(SlotState::kStable);
-        }
-    }
     Json::Value result(Json::arrayValue);
     while (const auto move = PlanRebalanceStep(input)) {
         Json::Value entry;

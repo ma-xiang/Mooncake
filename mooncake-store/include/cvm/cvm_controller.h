@@ -109,8 +109,9 @@ class CvmController {
         std::chrono::milliseconds bootstrap_quiet_period{10000};
         std::chrono::milliseconds self_fence_margin{1000};
         std::chrono::milliseconds rebalance_join_stable{60000};
-        uint32_t rebalance_max_inflight = 2;
+        uint32_t rebalance_max_inflight = 2;  // Automatic and manual moves.
         uint32_t standby_copies = 1;
+        uint32_t standby_max_lag_batches = 8;
         bool enable_snapshots = false;
         uint64_t snapshot_interval_seconds = 600;
         uint32_t snapshot_max_inflight = 2;
@@ -164,6 +165,8 @@ class CvmController {
     // §15 masters revision 一致：归属 CAS 推进 → 递增 → 客户端 STALE_ROUTE
     // 比对可感知归属变化。
     int64_t GetCachedRingSlotsRevision();
+    // Also advances when reconciliation repairs the cache at the same revision.
+    uint64_t GetCachedRingSlotsGeneration();
     // ring_slots 模型是否启用（存在任一归属记录）。注意 group_count 不能
     // 作启用判定：旧集群（§15）的 cluster_meta 反序列化后 G 也落默认 1。
     bool HasCachedRingSlotAssigns();
@@ -202,9 +205,6 @@ class CvmController {
     // and are auto-removed on master death. 0 until Start() succeeds.
     EtcdLeaseId GetLeaseId() const { return lease_id_.load(); }
 
-    ErrorCode StartRankMigration(uint32_t rank, const std::string& target_id,
-                                 bool force, std::string& detail);
-
    private:
     struct WatchState {
         std::mutex mutex;
@@ -221,7 +221,6 @@ class CvmController {
 
     std::atomic<EtcdLeaseId> lease_id_{0};
     std::atomic<bool> running_{false};
-    std::atomic<bool> masters_watch_armed_{false};
 
     // 当前角色（随名额协调动态变化）；初始为启动配置的 role。
     std::atomic<MasterRole> current_role_{MasterRole::kPrimary};
@@ -252,11 +251,13 @@ class CvmController {
     // 「revision<=0」门控拒绝的死锁。与缓存同临界区更新，保证 revision 与
     // assigns 一致。
     int64_t ring_slots_revision_{0};
+    EtcdRevisionId ring_snapshot_revision_{0};
+    uint64_t ring_slots_generation_{0};
     // 本进程曾观测到 ring_slots 记录（模型启用标记，只置位不回落）。
     // 幽灵写告警门控（见 HasSeenRingSlotsModel）。
     std::atomic<bool> ring_slots_model_seen_{false};
     // 「模型已启用但 refresh 失败」节流告警的上次时刻（steady_clock ms）。
-    // etcd 持续抖动时 MembershipLoop 每 5s 刷一次缓存，不节流会刷屏。
+    // etcd 持续抖动时 watch 重连反复刷新，不节流会刷屏。
     std::atomic<int64_t> last_stale_cache_warn_ms_{0};
     std::vector<std::pair<std::string, EtcdRevisionId>> bootstrap_members_;
     std::chrono::steady_clock::time_point bootstrap_members_since_{};
@@ -265,7 +266,6 @@ class CvmController {
         dead_primary_since_;
     std::map<uint32_t, std::string> reported_rank_ready_;
     std::mutex rank_ready_mutex_;
-    std::atomic<bool> ring_slots_watch_armed_{false};
     std::unique_ptr<WatchState> ring_slots_watch_state_;
     std::thread ring_slots_watch_thread_;
 
@@ -297,6 +297,16 @@ class CvmController {
         member_first_seen_;
     bool rebalance_requested_{false};
     bool oplog_fences_initialized_{false};
+    std::atomic<uint64_t> leader_inputs_generation_{1};
+    uint64_t applied_leader_inputs_generation_{0};
+    std::chrono::steady_clock::time_point next_leader_inputs_refresh_{};
+    std::vector<ReshardIntent> leader_intents_;
+    std::map<uint32_t, std::string> leader_readiness_;
+    RebalanceControl leader_control_;
+    std::string leader_control_raw_;
+    bool leader_control_absent_{true};
+    bool route_table_checked_{false};
+    bool leader_ring_refresh_pending_{false};
     std::chrono::steady_clock::time_point next_snapshot_scan_{};
     std::map<uint32_t, std::chrono::steady_clock::time_point>
         next_snapshot_check_;
@@ -309,7 +319,6 @@ class CvmController {
     std::map<uint32_t, std::vector<std::chrono::steady_clock::time_point>>
         rebalance_failures_;
 
-    void CancelMastersWatchAndWait();
     void MastersWatchLoop();
     void KeepaliveLoop();
     void LeaderLoop();
@@ -321,9 +330,17 @@ class CvmController {
     void ScheduleSnapshots(const std::vector<MasterRegistration>& members);
     bool ReRegister();
     void MembershipLoop();
-    void CancelRingSlotsWatchAndWait();
-    // 两层循环（外层 arm / 内层处理，broken 才重 arm），结构与
-    // MastersWatchLoop 同构（避免 "already being watched" 刷屏教训）。
+    bool RefreshLeaderInputs();
+    ErrorCode StartRankMigration(const RingSlotAssign& assignment,
+                                 const std::vector<MasterRegistration>& members,
+                                 const std::string& target_id, bool force,
+                                 std::string& detail);
+    static void RingSlotWatchCallback(void* ctx, const char* key,
+                                      size_t key_size, const char* value,
+                                      size_t value_size, int event_type,
+                                      int64_t mod_revision);
+    // Full snapshot at startup, after a watch break, and periodically.
+    // Incremental events are applied between snapshots.
     void RingSlotsWatchLoop();
     // 全量重拉 ring_slots + cluster_meta(G) 并在锁内整体替换缓存。
     // watch 事件与周期兜底共用；失败保留旧缓存（宁可旧，不可无）。

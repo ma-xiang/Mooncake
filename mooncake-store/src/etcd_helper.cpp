@@ -636,12 +636,13 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
     const char* prefix, const size_t prefix_size, EtcdRevisionId start_revision,
     void* callback_context,
     void (*callback_func)(void*, const char*, size_t, const char*, size_t, int,
-                          int64_t)) {
+                          int64_t),
+    bool event_revision) {
     char* err_msg = nullptr;
     void* callback_func_ptr = reinterpret_cast<void*>(callback_func);
     int ret = EtcdStoreWatchWithPrefixFromRevisionWrapper(
         const_cast<char*>(prefix), (int)prefix_size,
-        static_cast<GoInt64>(start_revision), callback_context,
+        static_cast<GoInt64>(start_revision), event_revision, callback_context,
         callback_func_ptr, &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "prefix=" << std::string(prefix, prefix_size)
@@ -690,6 +691,24 @@ ErrorCode EtcdHelper::WaitWatchWithPrefixStopped(const char* prefix,
         const_cast<char*>(prefix), (int)prefix_size, timeout_ms, &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "prefix=" << std::string(prefix, prefix_size)
+                   << ", timeout_ms=" << timeout_ms
+                   << ", error=" << (err_msg ? err_msg : "unknown");
+        if (err_msg) {
+            free(err_msg);
+        }
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    return ErrorCode::OK;
+}
+
+ErrorCode EtcdHelper::StopWatchWithPrefix(const std::string& prefix,
+                                         int timeout_ms) {
+    char* err_msg = nullptr;
+    int ret = EtcdStoreStopWatchWithPrefixWrapper(
+        const_cast<char*>(prefix.data()), static_cast<int>(prefix.size()),
+        timeout_ms, &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "prefix=" << prefix
                    << ", timeout_ms=" << timeout_ms
                    << ", error=" << (err_msg ? err_msg : "unknown");
         if (err_msg) {
@@ -944,7 +963,8 @@ ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
     const char* prefix, const size_t prefix_size, EtcdRevisionId start_revision,
     void* callback_context,
     void (*callback_func)(void*, const char*, size_t, const char*, size_t, int,
-                          int64_t)) {
+                          int64_t),
+    bool /*event_revision*/) {
     (void)prefix;
     (void)prefix_size;
     (void)start_revision;
@@ -967,6 +987,14 @@ ErrorCode EtcdHelper::WaitWatchWithPrefixStopped(const char* prefix,
                                                  int timeout_ms) {
     (void)prefix;
     (void)prefix_size;
+    (void)timeout_ms;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::StopWatchWithPrefix(const std::string& prefix,
+                                         int timeout_ms) {
+    (void)prefix;
     (void)timeout_ms;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;

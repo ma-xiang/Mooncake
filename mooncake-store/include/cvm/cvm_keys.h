@@ -179,10 +179,13 @@ inline std::string ReshardIntentPrefix(
 }
 
 // "/cvm/<namespace>/reshard_intent/<rank>"（零填充规则同 RingSlotAssignKey）
+inline std::string RankOpLogFencePrefix(const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "oplog_fence/";
+}
+
 inline std::string RankOpLogFenceKey(const std::string& cluster_namespace,
                                      uint32_t rank) {
-    return CvmNamespaceRoot(cluster_namespace) + "oplog_fence/" +
-           std::to_string(rank);
+    return RankOpLogFencePrefix(cluster_namespace) + std::to_string(rank);
 }
 
 inline std::string RankOpLogFenceValue(std::string_view owner_id,
@@ -206,10 +209,19 @@ inline std::string RankSnapshotJobKey(const std::string& cluster_namespace,
     return RankSnapshotJobPrefix(cluster_namespace) + std::to_string(rank);
 }
 
+inline std::string RankObjectEstimateKey(const std::string& cluster_namespace,
+                                         uint32_t rank) {
+    return CvmNamespaceRoot(cluster_namespace) + "rank_object_estimate/" +
+           std::to_string(rank);
+}
+
+inline std::string RankReadyPrefix(const std::string& cluster_namespace) {
+    return CvmNamespaceRoot(cluster_namespace) + "rank_ready/";
+}
+
 inline std::string RankReadyKey(const std::string& cluster_namespace,
                                 uint32_t rank) {
-    return CvmNamespaceRoot(cluster_namespace) + "rank_ready/" +
-           std::to_string(rank);
+    return RankReadyPrefix(cluster_namespace) + std::to_string(rank);
 }
 
 inline std::string ReshardIntentKey(const std::string& cluster_namespace,

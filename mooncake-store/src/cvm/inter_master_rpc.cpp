@@ -181,15 +181,16 @@ InterMasterRpcClient::AllocateReplicas(
     const std::string& master_id, const std::string& tenant_id,
     const std::string& key, uint64_t slice_length, uint64_t replica_num,
     const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token) {
+    uint64_t allocation_token, uint64_t owner_epoch) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    return invoke_rpc<&WrappedMasterService::InterMasterAllocateReplicas,
-                      std::vector<Replica::Descriptor>>(
+    return invoke_rpc<
+        &WrappedMasterService::InterMasterAllocateReplicasForEpoch,
+        std::vector<Replica::Descriptor>>(
         *address, tenant_id, key, slice_length, replica_num, preferred_segments,
-        allocation_token);
+        allocation_token, owner_epoch);
 }
 
 tl::expected<bool, ErrorCode> InterMasterRpcClient::FreeReplicas(

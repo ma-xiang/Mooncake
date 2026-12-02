@@ -461,6 +461,12 @@ class WrappedMasterService {
         uint64_t slice_length, uint64_t replica_num,
         const std::vector<std::string>& preferred_segments,
         uint64_t allocation_token);
+    tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
+    InterMasterAllocateReplicasForEpoch(
+        const std::string& tenant_id, const std::string& key,
+        uint64_t slice_length, uint64_t replica_num,
+        const std::vector<std::string>& preferred_segments,
+        uint64_t allocation_token, uint64_t owner_epoch);
 
     // Frees the keepalive entry (and thus the handles) previously created
     // by InterMasterAllocateReplicas. Returns true when an entry existed.

@@ -56,6 +56,7 @@
 #endif
 #include "etcd_helper.h"
 #include "cvm/cvm_keys.h"
+#include "cvm/ha_policy.h"
 #include "cvm/etcd_view_store.h"
 #ifdef STORE_USE_ETCD
 #include "ha/kv/etcd_ha_kv_backend.h"
@@ -619,8 +620,9 @@ MasterService::MasterService(const MasterServiceConfig& config)
       enable_oplog_(config.enable_ha && config.enable_oplog &&
                     ha::HaBackendSupportsOpLog(config.ha_backend_type)),
       weight_management_mutations_enabled_(
-          !enable_oplog_ ||
-          config.weight_management_oplog_capability_confirmed),
+          !submaster_ha_ &&
+          (!enable_oplog_ ||
+           config.weight_management_oplog_capability_confirmed)),
       oplog_batch_max_entries_(config.oplog_batch_max_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
@@ -1829,6 +1831,7 @@ ErrorCode MasterService::StartSlotOwnerHeartbeat() {
     // 16384 slots without overwriting each other.
     hb_config.dynamic_slot_resolver = [this]() {
         auto slots = ResolveOwnedSlotsForCvm();
+        ReclaimColdAllocations();
         {
             // Drain writes admitted under the previous owned-slot bitmap
             // before staging a released Partition's immutable export.
@@ -2588,7 +2591,7 @@ tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 MasterService::InterMasterAllocateReplicas(
     const std::string& tenant_id, const std::string& key, uint64_t slice_length,
     uint64_t replica_num, const std::vector<std::string>& preferred_segments,
-    uint64_t allocation_token) {
+    uint64_t allocation_token, uint64_t owner_epoch) {
     if (key.empty() || slice_length == 0 || replica_num == 0 ||
         allocation_token == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -2639,15 +2642,34 @@ MasterService::InterMasterAllocateReplicas(
     for (const auto& replica : allocation.value()) {
         descriptors.push_back(replica.get_descriptor());
     }
-    const std::string scoped_key = TenantId(tenant_id).MakeScopedKey(key);
+    const TenantId tenant(tenant_id);
+    const auto scoped_key = tenant.MakeScopedKey(key);
     {
         std::lock_guard<std::mutex> lock(inter_master_keepalive_mutex_);
-        // Replace any stale keepalive entry for the same key: erasing frees
-        // the old handles (idempotent re-PutStart after an aborted write).
-        inter_master_keepalive_.erase(scoped_key);
-        inter_master_keepalive_.emplace(
+        uint32_t rank = 0;
+        cvm::RingSlotAssign assignment;
+        if (cvm_controller_) {
+            const auto groups = cvm_controller_->GetCachedSlotGroupCount();
+            if (!tenant.IsValid() || groups == 0 || owner_epoch == 0) {
+                return tl::make_unexpected(ErrorCode::STALE_ROUTE);
+            }
+            rank = cvm::SlotToRank(cvm::KeySlot(tenant, key), groups);
+            if (!cvm_controller_->GetCachedRingSlotAssign(rank, assignment) ||
+                assignment.epoch != owner_epoch) {
+                return tl::make_unexpected(ErrorCode::STALE_ROUTE);
+            }
+        }
+        const auto previous = inter_master_keepalive_.find(scoped_key);
+        if (previous != inter_master_keepalive_.end() &&
+            cvm::IsColdAllocation(previous->second.owner_epoch,
+                                  assignment.cold_epoch)) {
+            RetireColdAllocation(std::move(previous->second),
+                                 assignment.cold_epoch);
+        }
+        inter_master_keepalive_.insert_or_assign(
             scoped_key, InterMasterAllocation{allocation_token,
-                                              std::move(allocation.value())});
+                                              std::move(allocation.value()),
+                                              rank, owner_epoch});
     }
     LOG(INFO) << "InterMasterAllocateReplicas: allocated " << descriptors.size()
               << " replica(s) for scoped_key=" << scoped_key
@@ -2672,6 +2694,16 @@ tl::expected<bool, ErrorCode> MasterService::InterMasterFreeReplicas(
             // entry here is a newer allocation and must stay alive.
             return false;
         }
+        cvm::RingSlotAssign assignment;
+        if (cvm_controller_ && it->second.owner_epoch != 0 &&
+            cvm_controller_->GetCachedRingSlotAssign(it->second.rank,
+                                                     assignment) &&
+            cvm::IsColdAllocation(it->second.owner_epoch,
+                                  assignment.cold_epoch)) {
+            RetireColdAllocation(std::move(it->second), assignment.cold_epoch);
+            inter_master_keepalive_.erase(it);
+            return true;
+        }
         released = std::move(it->second.replicas);
         inter_master_keepalive_.erase(it);
     }
@@ -2679,6 +2711,86 @@ tl::expected<bool, ErrorCode> MasterService::InterMasterFreeReplicas(
     LOG(INFO) << "InterMasterFreeReplicas: freed " << released.size()
               << " replica(s) for scoped_key=" << scoped_key;
     return true;
+}
+
+void MasterService::RetireColdAllocation(InterMasterAllocation allocation,
+                                         uint64_t cold_epoch) {
+    // Old clients may retain a read descriptor or a PutStart reservation.
+    // Start the grace period when this allocator observes the cold epoch.
+    retired_inter_master_allocations_.push_back(
+        {std::move(allocation), cold_epoch,
+         std::chrono::steady_clock::now() + ColdAllocationGrace()});
+}
+
+void MasterService::ReclaimColdAllocations() {
+    if (!cvm_controller_) {
+        return;
+    }
+    std::vector<RetiredInterMasterAllocation> due;
+    const auto now = std::chrono::steady_clock::now();
+    std::map<uint32_t, uint64_t> reset_epochs;
+    const auto generation = cvm_controller_->GetCachedRingSlotsGeneration();
+    if (generation != last_cold_scan_generation_) {
+        const auto view = cvm_controller_->BuildRingSlotsView();
+        last_cold_scan_generation_ = generation;
+        for (const auto& assignment : view.assigns()) {
+            if (assignment.cold_epoch == 0) {
+                continue;
+            }
+            auto& scanned = scanned_cold_epochs_[assignment.rank];
+            if (assignment.cold_epoch > scanned) {
+                reset_epochs.emplace(assignment.rank, assignment.cold_epoch);
+                scanned = assignment.cold_epoch;
+            }
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(inter_master_keepalive_mutex_);
+        if (!reset_epochs.empty()) {
+            for (auto it = inter_master_keepalive_.begin();
+                 it != inter_master_keepalive_.end();) {
+                auto& allocation = it->second;
+                const auto reset = reset_epochs.find(allocation.rank);
+                if (reset == reset_epochs.end() ||
+                    !cvm::IsColdAllocation(allocation.owner_epoch,
+                                           reset->second)) {
+                    ++it;
+                    continue;
+                }
+                RetireColdAllocation(std::move(allocation), reset->second);
+                it = inter_master_keepalive_.erase(it);
+            }
+        }
+        const auto ready = std::partition(
+            retired_inter_master_allocations_.begin(),
+            retired_inter_master_allocations_.end(),
+            [&](const auto& retired) { return retired.reclaim_after > now; });
+        std::move(ready, retired_inter_master_allocations_.end(),
+                  std::back_inserter(due));
+        retired_inter_master_allocations_.erase(
+            ready, retired_inter_master_allocations_.end());
+    }
+    struct ReclaimStats {
+        uint64_t observed_objects{0};
+        uint64_t reclaimed_bytes{0};
+    };
+    std::map<std::pair<uint32_t, uint64_t>, ReclaimStats> audit;
+    for (const auto& retired : due) {
+        auto& stats = audit[{retired.allocation.rank, retired.cold_epoch}];
+        ++stats.observed_objects;
+        for (const auto& replica : retired.allocation.replicas) {
+            stats.reclaimed_bytes += replica.get_memory_buffer_size();
+        }
+    }
+    due.clear();  // Actual allocator releases happen before the audit.
+    for (const auto& [generation, stats] : audit) {
+        LOG(WARNING) << "cold_cache_allocation_reclaim"
+                     << " rank=" << generation.first
+                     << " cold_epoch=" << generation.second
+                     << " store=" << master_id_
+                     << " observed_old_objects=" << stats.observed_objects
+                     << " reclaimed_bytes=" << stats.reclaimed_bytes;
+    }
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
@@ -2733,21 +2845,39 @@ MasterService::TryAllocateReplicasRemotely(
         return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
     }
     const std::string tenant_str = tenant_id.value();
+    uint64_t owner_epoch = 0;
+    if (cvm_controller_) {
+        const auto groups = cvm_controller_->GetCachedSlotGroupCount();
+        cvm::RingSlotAssign assignment;
+        if (groups == 0 ||
+            !cvm_controller_->GetCachedRingSlotAssign(
+                cvm::SlotToRank(cvm::KeySlot(tenant_id, key), groups),
+                assignment) ||
+            assignment.primary_id != master_id_) {
+            return tl::make_unexpected(ErrorCode::STALE_ROUTE);
+        }
+        owner_epoch = assignment.epoch;
+    }
     // Names this allocation at the peer; a free for an earlier allocation
     // of the same key, still queued, then leaves it alone.
     const uint64_t token =
         randomUniform<uint64_t>(1, std::numeric_limits<uint64_t>::max());
+    ErrorCode failure = ErrorCode::NO_AVAILABLE_HANDLE;
     for (const auto& member : inter_master_rpc_->GetMembers()) {
         if (member.master_id.empty() || member.master_id == master_id_) {
             continue;
         }
         auto remote = inter_master_rpc_->AllocateReplicas(
             member.master_id, tenant_str, key, value_length,
-            static_cast<uint64_t>(replica_num), preferred_segments, token);
+            static_cast<uint64_t>(replica_num), preferred_segments, token,
+            owner_epoch);
         if (!remote.has_value()) {
             VLOG(1) << "Remote allocation on " << member.master_id
                     << " failed for key=" << key << ": "
                     << toString(remote.error());
+            if (remote.error() == ErrorCode::STALE_ROUTE) {
+                failure = ErrorCode::STALE_ROUTE;
+            }
             continue;
         }
         if (remote->size() < replica_num) {
@@ -2812,7 +2942,7 @@ MasterService::TryAllocateReplicasRemotely(
                   << " on segment owner " << member.master_id;
         return replicas;
     }
-    return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    return tl::make_unexpected(failure);
 #else
     (void)key;
     (void)tenant_id;
@@ -3827,7 +3957,7 @@ MasterService::InterMasterAllocateReplicas(const std::string&,
                                            const std::string&, uint64_t,
                                            uint64_t,
                                            const std::vector<std::string>&,
-                                           uint64_t) {
+                                           uint64_t, uint64_t) {
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
 }
 tl::expected<bool, ErrorCode> MasterService::InterMasterFreeReplicas(
@@ -9489,6 +9619,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                                          invalid_replica_endpoints_.end());
     }
 
+    ErrorCode replica_allocation_error = ErrorCode::NO_AVAILABLE_HANDLE;
     if (config.replica_num > 0) {
         std::vector<std::string> preferred_segments;
         auto append_preferred_segment = [&preferred_segments](
@@ -9560,6 +9691,8 @@ auto MasterService::AllocateReplicas(const std::string& key,
             if (remote_replicas.has_value()) {
                 allocation_result = std::move(remote_replicas);
                 remote_release.armed = true;
+            } else if (remote_replicas.error() == ErrorCode::STALE_ROUTE) {
+                replica_allocation_error = ErrorCode::STALE_ROUTE;
             }
         }
         if (!allocation_result.has_value()) {
@@ -9573,7 +9706,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 if (has_enough_memory_segments) {
                     need_mem_eviction_ = true;
                 }
-                return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+                return tl::make_unexpected(replica_allocation_error);
             }
         } else {
             allocated_memory_replicas = allocation_result->size();
@@ -9639,7 +9772,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
                 << ", allocated_memory_replicas=" << allocated_memory_replicas
                 << ", requested_nof_replicas=" << config.nof_replica_num
                 << ", allocated_nof_replicas=" << allocated_nof_replicas;
-        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        return tl::make_unexpected(replica_allocation_error);
     }
 
     // Best-effort / flexible modes may pass the check above with fewer
@@ -17294,7 +17427,8 @@ ErrorCode MasterService::PreparePartitionOpLogEntry(OpLogEntry& entry) {
             std::from_chars(entry.object_key.data(), end, parsed);
         if (result.ec != std::errc() || result.ptr != end ||
             parsed >= cvm::SlotCount()) {
-            return ErrorCode::OK;
+            // No rank means no ownership fence or recoverable replay stream.
+            return ErrorCode::INVALID_PARAMS;
         }
         slot = static_cast<uint16_t>(parsed);
     } else if (entry.op_type == OpType::PUT_END ||
@@ -17304,7 +17438,17 @@ ErrorCode MasterService::PreparePartitionOpLogEntry(OpLogEntry& entry) {
                entry.op_type == OpType::OBJECT_STORAGE_MUTATION) {
         slot = cvm::KeySlot(TenantId(entry.tenant_id), entry.object_key);
     } else {
-        return ErrorCode::OK;
+        // Segment events are audit records. CVM recovery reads the neutral
+        // segment descriptors and uses the mount protocol for allocator state.
+        switch (entry.op_type) {
+            case OpType::SEGMENT_MOUNT:
+            case OpType::SEGMENT_UNMOUNT:
+            case OpType::SEGMENT_UPDATE:
+                return ErrorCode::OK;
+            default:
+                // Weight state is process-local and has no shared CVM store.
+                return ErrorCode::NOT_SUPPORTED;
+        }
     }
     const auto groups = cvm_controller_->GetCachedSlotGroupCount();
     if (groups == 0) {
@@ -17355,6 +17499,7 @@ ErrorCode MasterService::WritePartitionOpLogBatch(const OpLogBatchRecord& batch,
          cvm_controller_->RegistrationRevision()}};
     std::vector<EtcdHelper::TxnPut> puts;
     for (const auto& [rank, stream] : streams) {
+        // Only segment audit events can reach the per-master stream.
         const std::string source = rank == UINT32_MAX
                                        ? "global/" + master_id_
                                        : PartitionOpLogSourceId(rank);
@@ -17651,6 +17796,12 @@ ErrorCode MasterService::RecoverStateFromOpLogStream(
 // 一次性触发；本进程内 oplog_replay_finalized_sources_ 定局登记保证
 // 不会二次重放）。瞬态失败有界重试——rank 未迁移的快重启场景下这是
 // 唯一自愈点（ImportSlotMetadata 不会重触），放弃重试即空态 serve。
+std::chrono::milliseconds MasterService::ColdAllocationGrace() const {
+    return std::max(std::chrono::milliseconds(default_kv_lease_ttl_),
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        put_start_release_timeout_sec_));
+}
+
 ErrorCode MasterService::MaterializeCvmRank(
     uint32_t rank, uint64_t epoch,
     const std::vector<StandbyObjectEntry>& objects,
@@ -17702,11 +17853,32 @@ ErrorCode MasterService::MaterializeCvmRank(
                                 {}});
         }
     }
+    if (assignment.cold_epoch == epoch &&
+        assignment.state == static_cast<int32_t>(cvm::SlotState::kMigrating)) {
+        auto& [seen_epoch, resume_at] = cold_install_after_[rank];
+        const auto now = std::chrono::steady_clock::now();
+        if (seen_epoch != epoch) {
+            seen_epoch = epoch;
+            resume_at = now + ColdAllocationGrace();
+        }
+        if (now < resume_at) {
+            return ErrorCode::SLOT_MIGRATING;
+        }
+        const auto slots = cvm::RankOwnedSlots(rank, groups);
+        if (!slots.empty()) {
+            std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
+            const auto err = DropSlotMetadataRange(slots.front(), slots.back());
+            if (err != ErrorCode::OK) {
+                return err;
+            }
+        }
+    }
     const auto materialized =
         MaterializeReplayedState(rank_objects, segments, vsegments);
     if (!materialized) {
         return materialized.error();
     }
+    cold_install_after_.erase(rank);
     materialized_cvm_epochs_[rank] = epoch;
     return ErrorCode::OK;
 }

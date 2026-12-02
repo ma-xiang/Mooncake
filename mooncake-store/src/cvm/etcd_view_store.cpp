@@ -32,6 +32,7 @@ struct RangeKvWithRevision {
     std::string key;
     std::string value;
     int64_t create_revision{0};
+    EtcdRevisionId mod_revision{0};
 };
 
 ErrorCode ParseRangeJson(const std::string& json,
@@ -56,8 +57,11 @@ ErrorCode ParseRangeJson(const std::string& json,
         RangeKvWithRevision kv;
         kv.key = item["key"].asString();
         kv.value = item["value"].asString();
-        if (item.isMember("create_revision") && item["create_revision"].isNumeric()) {
+        if (item["create_revision"].isIntegral()) {
             kv.create_revision = item["create_revision"].asInt64();
+        }
+        if (item["mod_revision"].isIntegral()) {
+            kv.mod_revision = item["mod_revision"].asInt64();
         }
         kvs.push_back(std::move(kv));
     }
@@ -712,61 +716,52 @@ ErrorCode EtcdViewStore::LoadAllRingSlotAssigns(
                        << "etcd corrupted";
             return ErrorCode::INTERNAL_ERROR;
         }
+        assign.mod_revision = kv.mod_revision;
         out.push_back(std::move(assign));
     }
     return ErrorCode::OK;
 }
 
 ErrorCode EtcdViewStore::CASSwitchRingSlotOwner(
-    const std::string& cluster_namespace, uint32_t rank,
-    uint64_t expected_epoch, const std::string& new_primary_id,
-    SlotState new_state, const std::string& migrating_to_id,
-    RingSlotAssign& out, const std::vector<std::string>* new_standby_ids,
-    const CvmWriteFence& fence, const std::string& recovery_source_id,
-    bool clear_intent, const std::string* cold_start_cursor) {
-    if (new_primary_id.empty()) {
+    const std::string& cluster_namespace, const RingSlotAssign& current,
+    const std::string& new_primary_id, SlotState new_state,
+    const std::string& migrating_to_id, RingSlotAssign& out,
+    const std::vector<std::string>* new_standby_ids, const CvmWriteFence& fence,
+    const std::string& recovery_source_id, bool clear_intent,
+    const std::string* cold_start_cursor) {
+    if (new_primary_id.empty() || current.mod_revision <= 0) {
         return ErrorCode::INVALID_PARAMS;
     }
 
+    const auto rank = current.rank;
     const auto key = RingSlotAssignKey(cluster_namespace, rank);
-    std::string raw;
-    EtcdRevisionId mod_revision = 0, read_revision = 0;
-    ErrorCode err =
-        EtcdHelper::GetRevisioned(key, false, raw, mod_revision, read_revision);
-    RingSlotAssign current;
-    if (err == ErrorCode::OK) {
-        err = DeserializeRingSlotAssign(raw, current);
-    }
-    if (err != ErrorCode::OK) {
-        return err;
-    }
-    if (current.rank != rank || current.epoch != expected_epoch) {
-        return ErrorCode::STALE_ROUTE;
-    }
-
     out = current;
     out.primary_id = new_primary_id;
     out.state = static_cast<int32_t>(new_state);
     out.migrating_to_id = migrating_to_id;
     out.recovery_source_id = recovery_source_id;
     out.epoch =
-        expected_epoch +
+        current.epoch +
         (current.primary_id != out.primary_id || cold_start_cursor ? 1 : 0);
+    if (cold_start_cursor) {
+        out.cold_epoch = out.epoch;
+    }
     if (new_standby_ids != nullptr) {
         out.standby_ids = *new_standby_ids;
     }
 
-    err = StoreRingSlotAndRoute(
-        cluster_namespace, out,
-        {{key,
-          EtcdHelper::TxnCompareKind::kModRevisionEquals,
-          {},
-          mod_revision}},
-        &current, fence,
-        clear_intent ? std::vector<std::string>{ReshardIntentKey(
-                           cluster_namespace, rank)}
-                     : std::vector<std::string>{},
-        cold_start_cursor);
+    std::vector<std::string> remove_keys;
+    if (clear_intent) {
+        remove_keys = {ReshardIntentKey(cluster_namespace, rank),
+                       RankReadyKey(cluster_namespace, rank)};
+    }
+    const auto err =
+        StoreRingSlotAndRoute(cluster_namespace, out,
+                              {{key,
+                                EtcdHelper::TxnCompareKind::kModRevisionEquals,
+                                {},
+                                current.mod_revision}},
+                              &current, fence, remove_keys, cold_start_cursor);
     return err == ErrorCode::ETCD_TRANSACTION_FAIL ? ErrorCode::STALE_ROUTE
                                                     : err;
 }
@@ -779,17 +774,10 @@ ErrorCode EtcdViewStore::WatchMasters(const std::string& cluster_namespace,
                                                    start_revision, ctx, cb);
 }
 
-ErrorCode EtcdViewStore::CancelWatchMasters(
-    const std::string& cluster_namespace) {
-    const std::string prefix = MasterRegistrationPrefix(cluster_namespace);
-    return EtcdHelper::CancelWatchWithPrefix(prefix.data(), prefix.size());
-}
-
-ErrorCode EtcdViewStore::WaitWatchMastersStopped(
+ErrorCode EtcdViewStore::StopWatchMasters(
     const std::string& cluster_namespace, int timeout_ms) {
-    const std::string prefix = MasterRegistrationPrefix(cluster_namespace);
-    return EtcdHelper::WaitWatchWithPrefixStopped(prefix.data(), prefix.size(),
-                                                  timeout_ms);
+    const auto prefix = MasterRegistrationPrefix(cluster_namespace);
+    return EtcdHelper::StopWatchWithPrefix(prefix, timeout_ms);
 }
 
 // ---- RingSlot ownership watch ----
@@ -799,20 +787,14 @@ ErrorCode EtcdViewStore::WatchRingSlots(const std::string& cluster_namespace,
                                        void* ctx, WatchCallback cb) {
     const std::string prefix = RingSlotAssignPrefix(cluster_namespace);
     return EtcdHelper::WatchWithPrefixFromRevision(prefix.data(), prefix.size(),
-                                                   start_revision, ctx, cb);
+                                                   start_revision, ctx, cb,
+                                                   /*event_revision=*/true);
 }
 
-ErrorCode EtcdViewStore::CancelWatchRingSlots(
-    const std::string& cluster_namespace) {
-    const std::string prefix = RingSlotAssignPrefix(cluster_namespace);
-    return EtcdHelper::CancelWatchWithPrefix(prefix.data(), prefix.size());
-}
-
-ErrorCode EtcdViewStore::WaitWatchRingSlotsStopped(
+ErrorCode EtcdViewStore::StopWatchRingSlots(
     const std::string& cluster_namespace, int timeout_ms) {
-    const std::string prefix = RingSlotAssignPrefix(cluster_namespace);
-    return EtcdHelper::WaitWatchWithPrefixStopped(prefix.data(), prefix.size(),
-                                                  timeout_ms);
+    const auto prefix = RingSlotAssignPrefix(cluster_namespace);
+    return EtcdHelper::StopWatchWithPrefix(prefix, timeout_ms);
 }
 
 ErrorCode EtcdViewStore::SerializeRouteTable(const RouteTable& table,
@@ -1035,7 +1017,7 @@ ErrorCode DeserializeReshardIntent(const std::string& in,
 
 ErrorCode EtcdViewStore::CreateReshardIntent(
     const std::string& cluster_namespace, const ReshardIntent& intent,
-    const CvmWriteFence& fence) {
+    const CvmWriteFence& fence, EtcdRevisionId assignment_revision) {
     if (intent.source_primary_id.empty() ||
         intent.target_primary_id.empty()) {
         return ErrorCode::INVALID_PARAMS;
@@ -1051,6 +1033,10 @@ ErrorCode EtcdViewStore::CreateReshardIntent(
           EtcdHelper::TxnCompareKind::kCreateRevisionEquals,
           {},
           fence.term},
+         {RingSlotAssignKey(cluster_namespace, intent.rank),
+          EtcdHelper::TxnCompareKind::kModRevisionEquals,
+          {},
+          assignment_revision},
          {key, EtcdHelper::TxnCompareKind::kKeyNotExists}},
         {{key, value}});
 }
@@ -1066,6 +1052,50 @@ ErrorCode EtcdViewStore::DeleteReshardIntent(
         return ErrorCode::OK;
     }
     return err;
+}
+
+namespace {
+
+ErrorCode LoadRankValues(const std::string& prefix,
+                         std::map<uint32_t, std::string>& out) {
+    const auto end = PrefixEnd(prefix);
+    std::string json;
+    EtcdRevisionId revision = 0;
+    const auto read =
+        EtcdHelper::GetRangeAsJson(prefix.data(), prefix.size(), end.data(),
+                                   end.size(), 0, json, revision);
+    if (read != ErrorCode::OK) {
+        return read;
+    }
+    std::vector<RangeKvWithRevision> kvs;
+    const auto parse = ParseRangeJson(json, kvs);
+    if (parse != ErrorCode::OK) {
+        return parse;
+    }
+    std::map<uint32_t, std::string> next;
+    for (auto& kv : kvs) {
+        uint32_t rank = 0;
+        if (!ParseRankFromRingSlotKey(kv.key, prefix, rank)) {
+            return ErrorCode::DESERIALIZE_FAIL;
+        }
+        next.emplace(rank, std::move(kv.value));
+    }
+    out = std::move(next);
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
+ErrorCode EtcdViewStore::LoadRankOpLogFences(
+    const std::string& cluster_namespace,
+    std::map<uint32_t, std::string>& out) {
+    return LoadRankValues(RankOpLogFencePrefix(cluster_namespace), out);
+}
+
+ErrorCode EtcdViewStore::LoadRankReadiness(
+    const std::string& cluster_namespace,
+    std::map<uint32_t, std::string>& out) {
+    return LoadRankValues(RankReadyPrefix(cluster_namespace), out);
 }
 
 ErrorCode EtcdViewStore::LoadAllReshardIntents(

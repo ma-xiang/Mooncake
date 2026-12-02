@@ -468,6 +468,9 @@ DEFINE_uint32(expected_submaster_count, 0,
 DEFINE_uint32(
     submaster_standby_copies, 1,
     "Number of cross-host standbys per rank in submaster mode (1 or 2).");
+DEFINE_uint32(
+    submaster_standby_max_lag_batches, 8,
+    "Maximum standby lag in batches before warm takeover or migration.");
 DEFINE_string(ha_mode, "single_master", "HA mode: single_master | submaster.");
 DEFINE_uint32(cvm_http_port, 0,
               "Port for the CVM external HTTP API (CvmHttpServer). 0 keeps it "
@@ -851,6 +854,9 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetUInt32("submaster_standby_copies",
                              &master_config.submaster_standby_copies,
                              FLAGS_submaster_standby_copies);
+    default_config.GetUInt32("submaster_standby_max_lag_batches",
+                             &master_config.submaster_standby_max_lag_batches,
+                             FLAGS_submaster_standby_max_lag_batches);
     default_config.GetString("ha_mode", &master_config.ha_mode,
                              FLAGS_ha_mode);
     default_config.GetBool("enable_oplog", &master_config.enable_oplog,
@@ -1414,6 +1420,12 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
          !info.is_default)) {
         master_config.submaster_standby_copies = FLAGS_submaster_standby_copies;
     }
+    if ((google::GetCommandLineFlagInfo("submaster_standby_max_lag_batches",
+                                        &info) &&
+         !info.is_default)) {
+        master_config.submaster_standby_max_lag_batches =
+            FLAGS_submaster_standby_max_lag_batches;
+    }
     if ((google::GetCommandLineFlagInfo("ha_mode", &info) &&
          !info.is_default) ||
         !conf_set) {
@@ -1951,6 +1963,11 @@ int main(int argc, char* argv[]) {
                       "a master address, submaster_count >= 1 and 1 or 2 "
                       "standby copies";
         return 1;
+    }
+    if (master_config.ha_mode == "submaster" &&
+        master_config.weight_management_oplog_capability_confirmed) {
+        LOG(WARNING) << "Weight mutations are disabled in submaster mode "
+                        "until their state has a recoverable source";
     }
     if (master_config.enable_ha && ha_backend_connstring.empty()) {
         LOG(FATAL) << "HA backend connection string must be set when "

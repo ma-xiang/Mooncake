@@ -104,7 +104,7 @@ class InterMasterRpcClient {
         const std::string& master_id, const std::string& tenant_id,
         const std::string& key, uint64_t slice_length, uint64_t replica_num,
         const std::vector<std::string>& preferred_segments,
-        uint64_t allocation_token);
+        uint64_t allocation_token, uint64_t owner_epoch);
 
     // Frees replicas previously allocated via AllocateReplicas on the
     // target submaster. Returns true when a keepalive entry was found.

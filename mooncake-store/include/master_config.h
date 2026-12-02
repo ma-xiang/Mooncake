@@ -163,6 +163,7 @@ struct MasterConfig {
     uint32_t submaster_count = 1;
     uint32_t expected_submaster_count = 0;
     uint32_t submaster_standby_copies = 1;
+    uint32_t submaster_standby_max_lag_batches = 8;
     std::string ha_mode{"single_master"};
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled.
@@ -337,6 +338,7 @@ class MasterServiceSupervisorConfig {
     uint32_t submaster_count = 1;
     uint32_t expected_submaster_count = 0;
     uint32_t submaster_standby_copies = 1;
+    uint32_t submaster_standby_max_lag_batches = 8;
     std::string ha_mode{"single_master"};
     // CVM external HTTP API (CvmHttpServer) bind config. Port 0 keeps the
     // HTTP server disabled.
@@ -544,6 +546,8 @@ class MasterServiceSupervisorConfig {
         submaster_count = config.submaster_count;
         expected_submaster_count = config.expected_submaster_count;
         submaster_standby_copies = config.submaster_standby_copies;
+        submaster_standby_max_lag_batches =
+            config.submaster_standby_max_lag_batches;
         ha_mode = config.ha_mode;
         cvm_http_port = config.cvm_http_port;
         cvm_http_host = config.cvm_http_host;

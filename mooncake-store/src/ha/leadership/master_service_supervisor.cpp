@@ -634,6 +634,7 @@ class RingStandbyRuntime {
         uint64_t progress{0};
         EtcdLeaseId progress_lease{0};
         uint64_t reported_epoch{0};
+        std::optional<size_t> last_object_estimate;
         uint64_t replica_epoch{0};
         std::chrono::steady_clock::time_point restore_after;
         std::chrono::steady_clock::time_point snapshot_after;
@@ -778,6 +779,27 @@ class RingStandbyRuntime {
                     }
                     if (owner && now >= state.checkpoint_due) {
                         state.checkpoint_due = now + std::chrono::minutes(10);
+                        if (assignment.state ==
+                                static_cast<int32_t>(cvm::SlotState::kStable) &&
+                            !controller_->IsSelfFenced()) {
+                            const auto objects = state.replica->ObjectCount();
+                            if (state.last_object_estimate != objects &&
+                                EtcdHelper::TxnCompareAndPut(
+                                    {{cvm::RankOpLogFenceKey(cluster, rank),
+                                      EtcdHelper::TxnCompareKind::kValueEquals,
+                                      cvm::RankOpLogFenceValue(
+                                          self, assignment.epoch)},
+                                     {cvm::MasterRegistrationKey(cluster, self),
+                                      EtcdHelper::TxnCompareKind::
+                                          kCreateRevisionEquals,
+                                      {},
+                                      controller_->RegistrationRevision()}},
+                                    {{cvm::RankObjectEstimateKey(cluster, rank),
+                                      std::to_string(objects)}}) ==
+                                    ErrorCode::OK) {
+                                state.last_object_estimate = objects;
+                            }
+                        }
                         if (state.replica->SaveCheckpoint(self) !=
                             ErrorCode::OK) {
                             LOG(WARNING)
@@ -950,6 +972,8 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                       config.enable_oplog;
                                   cc_config.standby_copies =
                                       config.submaster_standby_copies;
+                                  cc_config.standby_max_lag_batches =
+                                      config.submaster_standby_max_lag_batches;
                                   cc_config.snapshot_interval_seconds =
                                       config.snapshot_interval_seconds;
                                   cvm_controller =
