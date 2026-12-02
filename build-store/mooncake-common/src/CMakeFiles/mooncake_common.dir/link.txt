@@ -1,0 +1,2 @@
+/usr/bin/ar qc libmooncake_common.a CMakeFiles/mooncake_common.dir/crc_checksum.cpp.o CMakeFiles/mooncake_common.dir/default_config.cpp.o CMakeFiles/mooncake_common.dir/environ.cpp.o CMakeFiles/mooncake_common.dir/rpc_client_io_context.cpp.o CMakeFiles/mooncake_common.dir/mooncake_logging.cpp.o
+/usr/bin/ranlib libmooncake_common.a

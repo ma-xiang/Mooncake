@@ -1,0 +1,2 @@
+/usr/bin/ar qc libmaster_service_test_dsl.a CMakeFiles/master_service_test_dsl.dir/scenario.cpp.o
+/usr/bin/ranlib libmaster_service_test_dsl.a

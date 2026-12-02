@@ -1,0 +1,1 @@
+/usr/bin/c++  -Wall -Wextra -Wno-unused-parameter -fPIC -g -fcoroutines -O3 CMakeFiles/ub_allocator_lifecycle_test.dir/ub_allocator_lifecycle_test.cpp.o "CMakeFiles/ub_allocator_lifecycle_test.dir/__/__/mooncake-transfer-engine/src/transport/kunpeng_transport/ub_allocator.cpp.o" -o ub_allocator_lifecycle_test  -lpthread 

@@ -1,0 +1,169 @@
+#
+# Copyright (c) 2024 Alibaba Group Holding Limited. All Rights Reserved.
+# DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+#
+# This code is free software; you can redistribute it and/or modify it
+# under the terms of the GNU General Public License version 2 only, as
+# published by the Free Software Foundation. Alibaba designates this
+# particular file as subject to the "Classpath" exception as provided
+# by Oracle in the LICENSE file that accompanied this code.
+#
+# This code is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License
+# version 2 for more details (a copy is included in the LICENSE file that
+# accompanied this code).
+#
+# You should have received a copy of the GNU General Public License version
+# 2 along with this work; if not, write to the Free Software Foundation,
+# Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301 USA.
+#
+
+name: Ubuntu 22.04 (llvm cov)
+
+on:
+  pull_request:
+    branches:
+      - main
+      - fix_coverage_show
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  prerequisites:
+    runs-on: ubuntu-22.04
+    permissions: write-all
+    outputs:
+      id: ${{ steps.get-base-commit.outputs.id }}
+    steps:
+      - name: 'Get Base Commit id'
+        id: get-base-commit
+        run: |
+          sudo apt install -y jq
+          base_commit_id=$(curl -s -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" -H "Accept: application/vnd.github.v3+json" https://api.github.com/repos/${{ github.repository }}/pulls/${{ github.event.pull_request.number }} | jq -r .base.sha)
+          echo "id=$base_commit_id" >> "$GITHUB_OUTPUT"
+        shell: bash
+      - name: 'Store Message'
+        run: |
+          mkdir -p ./msg
+          echo "action_id=${{github.run_id}}" >> ./msg/action_msg
+          echo "pr_id=${{github.event.pull_request.number}}" >> ./msg/action_msg
+        shell: bash
+      - name: 'Upload Action Message'
+        uses: actions/upload-artifact@v6
+        with:
+          name: action_msg
+          path: msg/
+
+  base-cov-test:
+    needs: prerequisites
+    runs-on: ubuntu-22.04
+    outputs:
+      data: ${{ steps.base-cov.outputs.data || steps.cached-base-cov.outputs.data }}
+    steps:
+      - name: 'Checkout source code'
+        uses: actions/checkout@v6
+      - name: 'Restore base coverage'
+        id: base-cov-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: base-coverage-cache
+          key: llvm-cov-base-v1-${{ needs.prerequisites.outputs.id }}-${{ hashFiles('.github/actions/coverage/action.yml') }}
+      - name: 'Read cached base coverage'
+        id: cached-base-cov
+        if: steps.base-cov-cache.outputs.cache-hit == 'true'
+        run: |
+          data=$(tr -d '[:space:]' < base-coverage-cache/data)
+          [[ "$data" =~ ^[0-9]+([.][0-9]+)?$ ]]
+          test -d base-coverage-cache/base-ylt-cov-report
+          echo "data=$data" >> "$GITHUB_OUTPUT"
+        shell: bash
+      - name: 'Upload cached base coverage report'
+        if: steps.base-cov-cache.outputs.cache-hit == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: base-ylt-cov-report
+          path: base-coverage-cache/base-ylt-cov-report
+      - name: 'Base coverage test'
+        id: base-cov
+        if: steps.base-cov-cache.outputs.cache-hit != 'true'
+        uses: ./.github/actions/coverage
+        with:
+          reset-commit-id: ${{ needs.prerequisites.outputs.id }}
+      - name: 'Prepare base coverage cache'
+        if: steps.base-cov-cache.outputs.cache-hit != 'true'
+        env:
+          COVERAGE_DATA: ${{ steps.base-cov.outputs.data }}
+        run: |
+          mkdir -p base-coverage-cache
+          cp -a build/output/tests/base-ylt-cov-report base-coverage-cache/
+          printf '%s\n' "$COVERAGE_DATA" > base-coverage-cache/data
+        shell: bash
+      - name: 'Save base coverage'
+        if: steps.base-cov-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: base-coverage-cache
+          key: llvm-cov-base-v1-${{ needs.prerequisites.outputs.id }}-${{ hashFiles('.github/actions/coverage/action.yml') }}
+
+  cov-test:
+    needs: prerequisites
+    runs-on: ubuntu-22.04
+    outputs:
+      data: ${{ steps.cov.outputs.data }}
+    steps:
+      - name: 'Checkout source code'
+        uses: actions/checkout@v6
+      - name: 'Cache coverage compilation'
+        uses: hendrikmuhs/ccache-action@v1.2.23
+        with:
+          key: llvm-cov-clang17-v1
+          max-size: 350MB
+      - name: 'Preserve compiler cache across checkout'
+        run: |
+          if [ -d .ccache ]; then
+            mv .ccache "$RUNNER_TEMP/coverage-ccache"
+          else
+            mkdir -p "$RUNNER_TEMP/coverage-ccache"
+          fi
+      - name: 'Coverage test'
+        id: cov
+        uses: ./.github/actions/coverage
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/coverage-ccache
+          CCACHE_MAXSIZE: 350MB
+          CCACHE_COMPRESS: 'true'
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        with:
+          reset-commit-id: ""
+      - name: 'Restore compiler cache for save'
+        if: always()
+        run: |
+          if [ -d "$RUNNER_TEMP/coverage-ccache" ]; then
+            mkdir -p .ccache
+            cp -a "$RUNNER_TEMP/coverage-ccache/." .ccache/
+          fi
+
+  compare-cov-data:
+    needs:
+      - base-cov-test
+      - cov-test
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 'Compare data'
+        run: |
+            sudo apt install -y bc
+            result=$(echo "${{ needs.cov-test.outputs.data }} > 70" | bc)
+            if [ "$result" -ne 1 ];then
+                echo "coverage cannot be lower than 70%!"
+                exit 1
+            fi
+            result=$(echo "${{ needs.cov-test.outputs.data }} > $(echo "${{ needs.base-cov-test.outputs.data}} * 0.97" | bc)" | bc)
+            if [ "$result" -ne 1 ];then
+                echo "coverage has decreased over 3%!"
+                exit 1
+            fi
+        shell: bash

@@ -1,0 +1,1 @@
+/usr/bin/c++  -Wall -Wextra -Wno-unused-parameter -fPIC -g -fcoroutines -O3 CMakeFiles/hf3fs_resource_manager_test.dir/hf3fs_resource_manager_test.cpp.o CMakeFiles/hf3fs_resource_manager_test.dir/__/src/hf3fs/hf3fs_resource_manager.cpp.o -o hf3fs_resource_manager_test  ../../lib/libgtest.a ../../lib/libgtest_main.a -lpthread ../../lib/libgtest.a 

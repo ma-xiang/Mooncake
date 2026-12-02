@@ -1,0 +1,1 @@
+/usr/bin/c++  -Wall -Wextra -Wno-unused-parameter -fPIC -g -fcoroutines -O3 CMakeFiles/ep_dispatch_slots_test.dir/dispatch_slots_test.cpp.o -o ep_dispatch_slots_test  ../../lib/libgtest.a ../../lib/libgtest_main.a -lpthread ../../lib/libgtest.a 

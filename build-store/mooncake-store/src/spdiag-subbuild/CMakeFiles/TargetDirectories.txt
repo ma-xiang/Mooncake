@@ -1,0 +1,3 @@
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate.dir
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/edit_cache.dir
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/rebuild_cache.dir
