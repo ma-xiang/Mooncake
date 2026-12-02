@@ -1,0 +1,1 @@
+/usr/bin/c++ -fPIC  -Wall -Wextra -Wno-unused-parameter -fPIC -g -fcoroutines -O3 -shared -Wl,-soname,libasio.so -o ../libasio.so CMakeFiles/asio_shared.dir/asio_impl.cpp.o  -Wl,-rpath,"\$ORIGIN" -lpthread -ldl -libverbs -lmlx5 

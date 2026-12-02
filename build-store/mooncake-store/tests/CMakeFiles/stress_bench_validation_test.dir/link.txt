@@ -1,0 +1,1 @@
+/usr/bin/c++  -Wall -Wextra -Wno-unused-parameter -fPIC -g -fcoroutines -O3 CMakeFiles/stress_bench_validation_test.dir/stress_bench_validation_test.cpp.o -o stress_bench_validation_test  ../src/cachelib_memory_allocator/libcachelib_memory_allocator.a -ldl -libverbs -lmlx5 

@@ -1,0 +1,46 @@
+{
+	"sources" : 
+	[
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate-complete.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-build.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-configure.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-download.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-install.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-mkdir.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-patch.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-test.rule"
+		},
+		{
+			"file" : "/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-update.rule"
+		}
+	],
+	"target" : 
+	{
+		"labels" : 
+		[
+			"spdiag-populate"
+		],
+		"name" : "spdiag-populate"
+	}
+}

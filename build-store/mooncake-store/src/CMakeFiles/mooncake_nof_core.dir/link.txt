@@ -1,0 +1,2 @@
+/usr/bin/ar qc libmooncake_nof_core.a CMakeFiles/mooncake_nof_core.dir/nof/page_registry.cpp.o CMakeFiles/mooncake_nof_core.dir/nof/probe_context_pool.cpp.o CMakeFiles/mooncake_nof_core.dir/config/spdk_controller_config.cpp.o
+/usr/bin/ranlib libmooncake_nof_core.a

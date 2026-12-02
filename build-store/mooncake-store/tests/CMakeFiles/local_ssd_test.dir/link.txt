@@ -1,0 +1,1 @@
+/usr/bin/c++  -Wall -Wextra -Wno-unused-parameter -fPIC -g -fcoroutines -O3 CMakeFiles/local_ssd_test.dir/local_ssd/local_ssd_test.cpp.o -o local_ssd_test  ../src/local_ssd/libmooncake_local_ssd.a ../../lib/libgtest.a ../../lib/libgtest_main.a ../src/cachelib_memory_allocator/libcachelib_memory_allocator.a -ldl -libverbs -lmlx5 ../../lib/libgtest.a 
