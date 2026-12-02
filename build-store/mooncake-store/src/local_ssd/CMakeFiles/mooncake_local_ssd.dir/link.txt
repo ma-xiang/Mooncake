@@ -1,0 +1,2 @@
+/usr/bin/ar qc libmooncake_local_ssd.a CMakeFiles/mooncake_local_ssd.dir/manager.cpp.o
+/usr/bin/ranlib libmooncake_local_ssd.a

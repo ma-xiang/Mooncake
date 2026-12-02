@@ -725,8 +725,12 @@ add_library(mooncake_store_shared_objects OBJECT
             ${MOONCAKE_STORE_SHARED_SOURCES})
 set_target_properties(mooncake_store_shared_objects
                       PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# cvm_controller.cpp includes config/client_host_identity_config.h, which
+# lives only under src/ (the same src-rooted include style the master/client
+# object targets already support).
 target_include_directories(mooncake_store_shared_objects
                            PRIVATE ${MOONCAKE_STORE_INCLUDE_DIRS}
+                                   ${CMAKE_CURRENT_SOURCE_DIR}
                                    ${MOONCAKE_STORE_SPDIAG_DEF_DIR})
 target_link_libraries(
   mooncake_store_shared_objects

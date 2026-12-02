@@ -1,0 +1,12 @@
+# This is a generated file and its contents are an internal implementation detail.
+# The download step will be re-executed if anything in this file changes.
+# No other meaning or use of this file is supported.
+
+method=url
+command=/usr/bin/cmake;-P;/workspace/build-store/_deps/yalantinglibs-subbuild/yalantinglibs-populate-prefix/src/yalantinglibs-populate-stamp/download-yalantinglibs-populate.cmake;COMMAND;/usr/bin/cmake;-P;/workspace/build-store/_deps/yalantinglibs-subbuild/yalantinglibs-populate-prefix/src/yalantinglibs-populate-stamp/verify-yalantinglibs-populate.cmake;COMMAND;/usr/bin/cmake;-P;/workspace/build-store/_deps/yalantinglibs-subbuild/yalantinglibs-populate-prefix/src/yalantinglibs-populate-stamp/extract-yalantinglibs-populate.cmake
+source_dir=/workspace/build-store/_deps/yalantinglibs-src
+work_dir=/workspace/build-store/_deps
+url(s)=https://github.com/alibaba/yalantinglibs/archive/54f9c0642386e7860e8e11ada698c484dc562d7d.tar.gz
+hash=SHA256=11040b1d3f859599e5453ef7e9b5f84f8afa2388b057330f4c667973e5b20f01
+no_extract=
+

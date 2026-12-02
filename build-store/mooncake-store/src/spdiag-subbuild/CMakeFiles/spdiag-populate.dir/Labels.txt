@@ -1,0 +1,14 @@
+# Target labels
+ spdiag-populate
+# Source files and their labels
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/CMakeFiles/spdiag-populate-complete.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-build.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-configure.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-download.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-install.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-mkdir.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-patch.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-test.rule
+/workspace/build-store/mooncake-store/src/spdiag-subbuild/spdiag-populate-prefix/src/spdiag-populate-stamp/spdiag-populate-update.rule
