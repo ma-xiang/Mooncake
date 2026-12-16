@@ -22,8 +22,8 @@
 //       a partition assignment and the aggregated route table are written by
 //       one etcd transaction, and a lost CAS leaves both keys untouched
 //   PublishRouteTable
-//       the compare matrix (absent / value / leader fence) and the one-shot
-//       catch-up publication after a bootstrap batch
+//       the compare matrix (absent / value / leader record / leader_revision
+//       CAS) and the one-shot catch-up publication after a bootstrap batch
 //   WatchRouteTable
 //       a watch event carries the whole table, so a consumer never has to
 //       read it back
@@ -291,6 +291,17 @@ class RoutePublishEtcdTest : public ::testing::Test {
         fence_.term = leader->create_revision;
         fence_.fixed_partitions = true;
 
+        // The rewritten base fences every control-plane write with the
+        // published leader record as well (LeaderCompares compare ②).
+        // Synthesize it exactly as the elected CVM would
+        // (cvm_controller.cpp:3172), minus the lease: this layer tests the
+        // compare semantics, not the lease lifecycle.
+        const auto leader_key = cvm::CvmLeaderKey(ns_);
+        const auto leader_value = cvm::CvmLeaderValue(kLeaderId, fence_.term);
+        ASSERT_EQ(EtcdHelper::Put(leader_key.data(), leader_key.size(),
+                                  leader_value.data(), leader_value.size()),
+                  ErrorCode::OK);
+
         // StorePartitionAndRoute builds the first table from the layout.
         ASSERT_EQ(
             EtcdViewStore::SaveClusterMeta(ns_, cvm::PartitionLayout{}, fence_),
@@ -326,9 +337,6 @@ class RoutePublishEtcdTest : public ::testing::Test {
         return EtcdViewStore::RegisterMaster(ns_, reg, lease);
     }
 
-    std::string LeaderKey() const {
-        return cvm::MasterRegistrationKey(ns_, kLeaderId);
-    }
     std::string AssignmentKey(uint32_t partition_id = kPartitionId) const {
         return cvm::AssignmentKey(ns_, partition_id);
     }
@@ -530,8 +538,7 @@ TEST_F(RoutePublishEtcdTest, RP4_PublishRouteTableCompareMatrix) {
 
     // ① absent + expect_absent: created.
     ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, first, /*expected_raw=*/"",
-                                               /*expect_absent=*/true,
-                                               LeaderKey(), fence_.term),
+                                               /*expect_absent=*/true, fence_),
               ErrorCode::OK);
     const auto created = ReadKey(RouteKey());
     ASSERT_TRUE(created.has_value());
@@ -546,47 +553,94 @@ TEST_F(RoutePublishEtcdTest, RP4_PublishRouteTableCompareMatrix) {
     ASSERT_EQ(EtcdViewStore::SerializeRouteTable(second, second_raw),
               ErrorCode::OK);
 
-    const auto expect_unchanged = [&](const char* what) {
+    // A failed compare writes nothing: the table is still exactly the one the
+    // compare was made against.
+    const auto expect_unchanged = [&](const std::string& expected_raw,
+                                      EtcdRevisionId expected_mod_revision,
+                                      const char* what) {
         const auto now = ReadKey(RouteKey());
         ASSERT_TRUE(now.has_value()) << what;
-        EXPECT_EQ(now->mod_revision, created->mod_revision) << what;
-        EXPECT_EQ(now->value, first_raw) << what;
+        EXPECT_EQ(now->mod_revision, expected_mod_revision) << what;
+        EXPECT_EQ(now->value, expected_raw) << what;
     };
 
     // ② expect_absent on a key that exists.
-    EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, second, "", true,
-                                               LeaderKey(), fence_.term),
+    EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, second, "", true, fence_),
               ErrorCode::ETCD_TRANSACTION_FAIL);
-    expect_unchanged("expect_absent on an existing table");
+    expect_unchanged(first_raw, created->mod_revision,
+                     "expect_absent on an existing table");
 
     // ③ the expected value is not the published one.
     EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, second, first_raw + " ",
-                                               false, LeaderKey(), fence_.term),
+                                               false, fence_),
               ErrorCode::ETCD_TRANSACTION_FAIL);
-    expect_unchanged("value compare against a wrong expected value");
+    expect_unchanged(first_raw, created->mod_revision,
+                     "value compare against a wrong expected value");
 
-    // ④ the leader term is not the one of the registration.
+    // ④ the fence term is not the create_revision of the registration
+    // (LeaderCompares ①), so the leader record does not match either (②).
+    auto bad_term = fence_;
+    bad_term.term += 1000;
     EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, second, first_raw, false,
-                                               LeaderKey(), fence_.term + 1000),
+                                               bad_term),
               ErrorCode::ETCD_TRANSACTION_FAIL);
-    expect_unchanged("leader term compare against a wrong revision");
+    expect_unchanged(first_raw, created->mod_revision,
+                     "leader term compare against a wrong revision");
 
-    // ⑤ a leader key nobody registered.
-    EXPECT_EQ(EtcdViewStore::PublishRouteTable(
-                  ns_, second, first_raw, false,
-                  cvm::MasterRegistrationKey(ns_, kGhostId), fence_.term),
-              ErrorCode::ETCD_TRANSACTION_FAIL);
-    expect_unchanged("leader key that does not exist");
+    // ⑤ a fence of a leader nobody registered: masters/<ghost> does not exist
+    // (LeaderCompares ①) and the leader record names another master (②).
+    auto ghost = fence_;
+    ghost.master_id = kGhostId;
+    EXPECT_EQ(
+        EtcdViewStore::PublishRouteTable(ns_, second, first_raw, false, ghost),
+        ErrorCode::ETCD_TRANSACTION_FAIL);
+    expect_unchanged(first_raw, created->mod_revision,
+                     "leader key that does not exist");
 
     // ⑥ the right expected value under the right fence: published, and the
     // revision moves forward.
-    ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, second, first_raw, false,
-                                               LeaderKey(), fence_.term),
-              ErrorCode::OK);
+    ASSERT_EQ(
+        EtcdViewStore::PublishRouteTable(ns_, second, first_raw, false, fence_),
+        ErrorCode::OK);
     const auto updated = ReadKey(RouteKey());
     ASSERT_TRUE(updated.has_value());
     EXPECT_EQ(updated->value, second_raw);
     EXPECT_GT(updated->mod_revision, created->mod_revision);
+
+    // ⑦ the optional leader_revision compare (LeaderCompares ③): a stale
+    // revision of the leader record fails the txn even when the value compare
+    // and the registration fence both pass.
+    RouteTable third = second;
+    third.version = 3;
+    std::string third_raw;
+    ASSERT_EQ(EtcdViewStore::SerializeRouteTable(third, third_raw),
+              ErrorCode::OK);
+
+    const auto leader_key = cvm::CvmLeaderKey(ns_);
+    std::string leader_raw;
+    EtcdRevisionId leader_mod = 0, leader_read = 0;
+    ASSERT_EQ(EtcdHelper::GetRevisioned(leader_key, /*serializable=*/false,
+                                        leader_raw, leader_mod, leader_read),
+              ErrorCode::OK);
+    ASSERT_GT(leader_mod, 0);
+
+    auto stale = fence_;
+    stale.leader_revision = leader_mod - 1;  // never moved since SetUp
+    EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, third, second_raw,
+                                               /*expect_absent=*/false, stale),
+              ErrorCode::ETCD_TRANSACTION_FAIL);
+    expect_unchanged(second_raw, updated->mod_revision,
+                     "stale leader_revision");
+
+    auto fresh = fence_;
+    fresh.leader_revision = leader_mod;
+    ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, third, second_raw,
+                                               /*expect_absent=*/false, fresh),
+              ErrorCode::OK);
+    const auto updated2 = ReadKey(RouteKey());
+    ASSERT_TRUE(updated2.has_value());
+    EXPECT_EQ(updated2->value, third_raw);
+    EXPECT_GT(updated2->mod_revision, updated->mod_revision);
 }
 
 // ---------------------------------------------------------------------------
@@ -626,8 +680,7 @@ TEST_F(RoutePublishEtcdTest,
     auto next = cvm::BuildRouteTable(stored, members, layout);
     next.version = 1;
     ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, next, /*expected_raw=*/"",
-                                               /*expect_absent=*/true,
-                                               LeaderKey(), fence_.term),
+                                               /*expect_absent=*/true, fence_),
               ErrorCode::OK);
 
     ASSERT_EQ(EtcdViewStore::LoadRouteTable(ns_, table, raw), ErrorCode::OK);
@@ -647,8 +700,7 @@ TEST_F(RoutePublishEtcdTest,
     ASSERT_TRUE(published.has_value());
     next.version = 2;
     EXPECT_EQ(EtcdViewStore::PublishRouteTable(ns_, next, /*expected_raw=*/"",
-                                               /*expect_absent=*/true,
-                                               LeaderKey(), fence_.term),
+                                               /*expect_absent=*/true, fence_),
               ErrorCode::ETCD_TRANSACTION_FAIL);
     const auto after = ReadKey(RouteKey());
     ASSERT_TRUE(after.has_value());
@@ -666,8 +718,7 @@ TEST_F(RoutePublishEtcdTest, RP6_WatchEventsCarryTheWholeTable) {
     first.version = 1;
     first.entries = {Entry(kPartitionId, kLeaderId, kLeaderAddress, 1)};
     ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, first, /*expected_raw=*/"",
-                                               /*expect_absent=*/true,
-                                               LeaderKey(), fence_.term),
+                                               /*expect_absent=*/true, fence_),
               ErrorCode::OK);
     const auto seeded = ReadKey(RouteKey());
     ASSERT_TRUE(seeded.has_value());
@@ -689,8 +740,7 @@ TEST_F(RoutePublishEtcdTest, RP6_WatchEventsCarryTheWholeTable) {
               ErrorCode::OK);
     const size_t before_put = collector.Size();
     ASSERT_EQ(EtcdViewStore::PublishRouteTable(ns_, second, seeded->value,
-                                               /*expect_absent=*/false,
-                                               LeaderKey(), fence_.term),
+                                               /*expect_absent=*/false, fence_),
               ErrorCode::OK);
     const auto updated = ReadKey(RouteKey());
     ASSERT_TRUE(updated.has_value());

@@ -50,6 +50,10 @@
 //     isolated segment is refused" therefore run on a single submaster; S4
 //     checks the per-master exclusion through the remote-allocation log line
 //     of each master instead.
+//   * a segment with no memory behind it may only be the target of a PutStart
+//     (a range reservation). It has to be unmounted, and its descriptor gone,
+//     before any real data write in the same cluster: a default-config PutOn
+//     may pick it and memcpy into its unmapped base.
 
 #include <algorithm>
 #include <atomic>
@@ -582,6 +586,17 @@ TEST_F(SubmasterStoreFaultSingleMasterTest,
     ASSERT_TRUE(allocated.has_value())
         << "the replacement on the same endpoint was excluded too: "
         << toString(allocated.error());
+
+    // The replacement has no memory backing: it proved the recovered-endpoint
+    // rule via PutStart (range reservation only). Before any real data write it
+    // must leave the allocator's candidate set, or the healing PutOn may land
+    // on it and memcpy into the unmapped address 0x500000000 (SIGSEGV).
+    ASSERT_TRUE(raw.UnmountSegment(replacement.id).has_value());
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return !FindDescriptorById(replacement_id).has_value(); }, 30000,
+        200))
+        << "the replacement descriptor did not go offline";
+    EXPECT_TRUE(MountedOn(replacement_id).empty());
 
     // The own incarnation registers again: the isolation is cleared.
     ASSERT_EQ(cvm::EtcdViewStore::RegisterStoreWithLease(
