@@ -15,14 +15,9 @@
 #include "common/byte_size.h"
 #include "common/scoped_vlog_timer.h"
 #include "cvm/etcd_view_store.h"
-#include "ha/kv/etcd_ha_kv_backend.h"
-#include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_batch_types.h"
-#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
-#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
-#include "ha/snapshot/object/peer_snapshot_object_store.h"
 #include "master_admin_service.h"
 #include "master_metric_manager.h"
 #include "master_service.h"
@@ -2580,7 +2575,7 @@ bool IsPartitionSnapshotArtifact(const std::string& root, const std::string& key
 }  // namespace
 
 PartitionSnapshotRpcService WrappedMasterService::PartitionSnapshots() {
-    return {master_service_.cluster_id(), master_service_.master_id(),
+    return {master_service_.cluster_id(),
             dynamic_cast<LocalFileSnapshotObjectStore*>(
                 master_service_.partition_snapshot_store())};
 }
@@ -2590,18 +2585,6 @@ WrappedMasterService::InterMasterReadPartitionSnapshot(
     const std::string& cluster, uint32_t partition, const std::string& key,
     uint64_t offset, uint64_t length) {
     return PartitionSnapshots().Read(cluster, partition, key, offset, length);
-}
-
-tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterRetainPartitionSnapshots(
-    const std::string& cluster, uint32_t partition, const std::string& source,
-    const std::string& token, const std::string& latest, const std::string& fallback) {
-    return PartitionSnapshots().Retain(cluster, partition, source, token, latest, fallback);
-}
-
-tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterStagePartitionSnapshot(
-    const std::string& cluster, uint32_t partition, const std::string& source,
-    const std::string& token, const std::string& candidate) {
-    return PartitionSnapshots().Stage(cluster, partition, source, token, candidate);
 }
 
 tl::expected<SnapshotObjectSlice, ErrorCode> PartitionSnapshotRpcService::Read(
@@ -2620,87 +2603,6 @@ tl::expected<SnapshotObjectSlice, ErrorCode> PartitionSnapshotRpcService::Read(
             ? ErrorCode::OBJECT_NOT_FOUND : ErrorCode::INTERNAL_ERROR);
     }
     return std::move(*read);
-}
-
-tl::expected<bool, ErrorCode> PartitionSnapshotRpcService::Retain(
-    const std::string& cluster, uint32_t partition, const std::string& source,
-    const std::string& token, const std::string& latest, const std::string& fallback) {
-    return CopyPartitionSnapshots(cluster, partition, source, token, latest,
-                                  fallback, /*staging=*/false);
-}
-
-tl::expected<bool, ErrorCode> PartitionSnapshotRpcService::Stage(
-    const std::string& cluster, uint32_t partition, const std::string& source,
-    const std::string& token, const std::string& candidate) {
-    return CopyPartitionSnapshots(cluster, partition, source, token, candidate,
-                                  {}, /*staging=*/true);
-}
-
-tl::expected<bool, ErrorCode> PartitionSnapshotRpcService::CopyPartitionSnapshots(
-    const std::string& cluster, uint32_t partition, const std::string& source,
-    const std::string& token, const std::string& latest,
-    const std::string& fallback, bool staging) {
-    if (cluster != cluster_id_ || partition >= cvm::kPartitionCount ||
-        source.empty() || token.empty() || source == master_id_ || !store_) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    const auto stream = PartitionOpLogSourceId(partition);
-    const auto lock = ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster, stream);
-    const auto root = ha::BuildBatchOpLogSnapshotRoot(cluster, stream);
-    EtcdHaKvBackend backend;
-    const auto lease_held = [&] {
-        std::string current;
-        return backend.Get(lock, current) == ErrorCode::OK && current == token;
-    };
-    const auto current_pointer = [&](const auto& key, const auto& expected) {
-        std::string current;
-        const auto error = backend.Get(key, current);
-        return expected.empty() ? error == ErrorCode::ETCD_KEY_NOT_EXIST
-                                : error == ErrorCode::OK && current == expected;
-    };
-    if (!lease_held() || latest.empty()) {
-        return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
-    }
-    if (staging) {
-        const auto candidate = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
-        if (!candidate || candidate->snapshot_id !=
-                std::to_string(candidate->last_included_batch_id) + "-" + token) {
-            return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-        }
-        uint64_t floor = 0;
-        const auto error = OpLogBatchStorage(cluster, backend, stream).ReadCompactionFloor(floor);
-        if (error != ErrorCode::OK) return tl::make_unexpected(error);
-        if (floor == 0 || candidate->last_included_batch_id < floor) {
-            return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
-        }
-    } else if (!current_pointer(ha::BuildBatchOpLogSnapshotLatestKey(cluster, stream), latest) ||
-               !current_pointer(ha::BuildBatchOpLogSnapshotFallbackKey(cluster, stream), fallback)) {
-        return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
-    }
-    cvm::InterMasterRpcClient rpc;
-    std::vector<cvm::MasterRegistration> members;
-    ViewVersionId revision = 0;
-    const auto error = cvm::EtcdViewStore::LoadAllMasters(cluster, members, revision);
-    if (error != ErrorCode::OK) return tl::make_unexpected(error);
-    rpc.UpdateMembers(members);
-    if (!rpc.ResolveAddress(source)) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    PeerSnapshotObjectStore peer(rpc, source, cluster, partition);
-    const auto cancelled = [&] { return !lease_held(); };
-    const auto retain = [&](const auto& pointer) {
-        return pointer.empty() || RetainBatchOpLogSnapshot(*store_, *store_, root, pointer, cancelled) ||
-               RetainBatchOpLogSnapshot(peer, *store_, root, pointer, cancelled);
-    };
-    if (!retain(latest) || !retain(fallback) || cancelled()) {
-        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
-    }
-    if (!staging) {
-        BatchOpLogSnapshotGc gc(backend, *store_, cluster, root, stream);
-        (void)gc.RunWhileLeaseHeld(latest, fallback.empty() ? std::nullopt : std::optional(fallback),
-                                  lease_held);
-    }
-    return true;
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -2946,8 +2848,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterGetReplicaList,
         &WrappedMasterService::InterMasterHandshake,
         &WrappedMasterService::InterMasterReadPartitionSnapshot,
-        &WrappedMasterService::InterMasterRetainPartitionSnapshots,
-        &WrappedMasterService::InterMasterStagePartitionSnapshot,
         &WrappedMasterService::InterMasterEtcdOutage,
         &WrappedMasterService::InterMasterPutStart,
         &WrappedMasterService::InterMasterUpsertStart,

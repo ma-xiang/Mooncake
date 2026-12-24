@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <sstream>
@@ -23,6 +25,23 @@ bool ShouldSampleHiFreqLog();
 // Deterministic variant used to correlate high-frequency logs across
 // processes and worker threads. A zero trace id falls back to random sampling.
 bool ShouldSampleHiFreqLog(uint64_t trace_id);
+
+// Share a time window across all threads that report the same diagnostic.
+class LogThrottle {
+   public:
+    bool TryAcquire(std::chrono::milliseconds interval) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count();
+        auto next_ms = next_ms_.load(std::memory_order_relaxed);
+        return now_ms >= next_ms && next_ms_.compare_exchange_strong(
+                                        next_ms, now_ms + interval.count(),
+                                        std::memory_order_relaxed);
+    }
+
+   private:
+    std::atomic<int64_t> next_ms_{0};
+};
 
 class ScopedTraceId {
    public:

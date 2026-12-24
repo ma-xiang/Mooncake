@@ -503,7 +503,8 @@ DEFINE_uint64(snapshot_chunk_object_count, 1000000,
 DEFINE_uint64(snapshot_interval_seconds, 600,
               "Interval between standby batch OpLog snapshots in seconds");
 DEFINE_string(snapshot_object_store_type, "",
-              "Batch OpLog snapshot object store type: local or s3");
+              "Batch OpLog snapshot object store type: local or s3. "
+              "Defaults to local in submaster mode.");
 DEFINE_int32(oplog_poll_interval_ms, 1000,
              "Batch-record standby poll interval.");
 DEFINE_uint32(oplog_batch_max_entries, 1024,
@@ -1986,6 +1987,10 @@ int main(int argc, char* argv[]) {
         !mooncake::ha::HaBackendSupportsOpLog(master_config.ha_backend_type)) {
         LOG(FATAL) << "enable_oplog requires ha_backend_type=etcd or redis";
         return 1;
+    }
+    if (master_config.ha_mode == "submaster" &&
+        master_config.snapshot_object_store_type.empty()) {
+        master_config.snapshot_object_store_type = "local";
     }
     if (auto error = ValidateBatchOpLogSnapshotConfig(master_config)) {
         LOG(FATAL) << *error;

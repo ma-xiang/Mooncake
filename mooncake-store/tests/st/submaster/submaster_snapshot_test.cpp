@@ -38,12 +38,8 @@
 #include "cvm/cvm_keys.h"
 #include "cvm/etcd_view_store.h"
 #include "cvm/inter_master_rpc.h"
-#include "ha/kv/etcd_ha_kv_backend.h"
 #include "ha/oplog/oplog_batch_codec.h"
-#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
-#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_publisher.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
-#include "ha/snapshot/batch_oplog/writer.h"
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 #include "ha/snapshot/object/peer_snapshot_object_store.h"
 #include "ha/snapshot/snapshot_maintenance_lease.h"
@@ -64,6 +60,9 @@ class SubmasterSnapshotTest : public SubmasterTestBase {
         opts.masterEnvs.resize(opts.numMasters);
         for (auto& env : opts.masterEnvs) {
             env["MOONCAKE_SNAPSHOT_LOCAL_PATH"] = dir.string();
+            env["MOONCAKE_SUBMASTER_SNAPSHOT_LOCAL_SHARED"] = "1";
+            env["MOONCAKE_SUBMASTER_CHECKPOINT_DIR"] =
+                (dir.parent_path() / "checkpoints").string();
             const auto port = TestPortAllocator::Instance().Reserve("snapshot_rpc");
             ASSERT_GT(port, 0);
             env["MOONCAKE_SUBMASTER_SNAPSHOT_RPC_PORT"] = std::to_string(port);
@@ -82,6 +81,7 @@ class SubmasterSnapshotTest : public SubmasterTestBase {
         for (uint32_t index = 0; index < opts.masterEnvs.size(); ++index) {
             auto& env = opts.masterEnvs[index];
             env["MOONCAKE_SNAPSHOT_LOCAL_PATH"] = SnapshotDisk(index).string();
+            env["MOONCAKE_SUBMASTER_SNAPSHOT_LOCAL_SHARED"] = "0";
             env["MOONCAKE_SUBMASTER_CHECKPOINT_DIR"] =
                 (SnapshotDisk(index) / "checkpoints").string();
         }
@@ -101,9 +101,7 @@ class SubmasterSnapshotTest : public SubmasterTestBase {
 };
 
 enum class SnapshotBaseline {
-    Latest, InvalidDescriptor, MissingManifest, ColdCursor, PeerLatest,
-    PeerFallback, PeerCorruptChunk, PeerRetentionUnavailable, PeerRetentionRecovers,
-    PeerRotationBlockedAfterPruning
+    Latest, InvalidDescriptor, MissingManifest, ColdCursor, CorruptChunk
 };
 
 class SubmasterSnapshotPeerRpcTest : public SubmasterSnapshotTest {
@@ -114,15 +112,15 @@ class SubmasterSnapshotPeerRpcTest : public SubmasterSnapshotTest {
     }
 };
 
-class SubmasterSnapshotRestartTest : public SubmasterSnapshotPeerRpcTest {
+class SubmasterSnapshotRestartTest : public SubmasterSnapshotTest {
    protected:
     int GetTestCaseTimeoutSecs() const override { return 480; }
 };
 
-class SubmasterSnapshotFloorFenceTest : public SubmasterSnapshotPeerRpcTest {
+class SubmasterSnapshotFloorFenceTest : public SubmasterSnapshotTest {
    protected:
     void ConfigureCluster(SubmasterClusterOptions& opts) override {
-        SubmasterSnapshotPeerRpcTest::ConfigureCluster(opts);
+        SubmasterSnapshotTest::ConfigureCluster(opts);
         opts.standbyCopies = 2;
         for (uint32_t i = 0; i < opts.numMasters; ++i) {
             opts.masterEnvs[i]["MOONCAKE_TEST_FAILPOINT_DIR"] =
@@ -138,6 +136,25 @@ class SubmasterSnapshotFloorFenceTest : public SubmasterSnapshotPeerRpcTest {
     int GetTestCaseTimeoutSecs() const override { return 420; }
 };
 
+class SubmasterSnapshotSingleMasterTest : public SubmasterSnapshotTest {
+   protected:
+    void ConfigureCluster(SubmasterClusterOptions& opts) override {
+        opts.numMasters = 1;
+        SubmasterSnapshotTest::ConfigureCluster(opts);
+    }
+
+    void VerifySnapshotRotation(bool expect_floor, const std::filesystem::path& disk);
+};
+
+class SubmasterPrivateSnapshotDiskTest : public SubmasterSnapshotSingleMasterTest {
+   protected:
+    void ConfigureCluster(SubmasterClusterOptions& opts) override {
+        SubmasterSnapshotSingleMasterTest::ConfigureCluster(opts);
+        opts.masterFlags.erase("snapshot_object_store_type");
+        UseIndependentDisks(opts);
+    }
+};
+
 class SubmasterSnapshotBudgetTest : public SubmasterSnapshotTest {
    protected:
     void ConfigureCluster(SubmasterClusterOptions& opts) override {
@@ -151,34 +168,6 @@ class SubmasterSnapshotRecoveryTest
     : public SubmasterSnapshotTest,
       public ::testing::WithParamInterface<SnapshotBaseline> {
    protected:
-    bool UsesIndependentDisks() const {
-        return GetParam() == SnapshotBaseline::PeerLatest ||
-               GetParam() == SnapshotBaseline::PeerFallback ||
-               GetParam() == SnapshotBaseline::PeerCorruptChunk ||
-               GetParam() == SnapshotBaseline::PeerRetentionUnavailable ||
-               GetParam() == SnapshotBaseline::PeerRetentionRecovers ||
-               GetParam() == SnapshotBaseline::PeerRotationBlockedAfterPruning;
-    }
-
-    void HidePeerDisks(uint32_t publisher, std::vector<std::filesystem::path>& offline) {
-        for (uint32_t index = 0; index < cluster().MasterCount(); ++index) {
-            if (index == publisher) continue;
-            const auto disk = SnapshotDisk(index);
-            std::filesystem::rename(disk, disk.string() + ".offline");
-            std::ofstream blocked(disk);
-            ASSERT_TRUE(blocked.good());
-            offline.push_back(disk);
-        }
-    }
-
-    void RestorePeerDisks(const std::vector<std::filesystem::path>& offline) {
-        for (const auto& disk : offline) {
-            ASSERT_TRUE(std::filesystem::is_regular_file(disk));
-            ASSERT_TRUE(std::filesystem::remove(disk));
-            std::filesystem::rename(disk.string() + ".offline", disk);
-        }
-    }
-
     void ConfigureCluster(SubmasterClusterOptions& opts) override {
         SubmasterSnapshotTest::ConfigureCluster(opts);
         if (GetParam() == SnapshotBaseline::ColdCursor) {
@@ -188,12 +177,9 @@ class SubmasterSnapshotRecoveryTest
         for (auto& env : opts.masterEnvs) {
             env["MC_STANDBY_MUTUAL_PAIRING"] = "0";
         }
-        if (UsesIndependentDisks()) UseIndependentDisks(opts);
     }
 
-    int GetTestCaseTimeoutSecs() const override {
-        return GetParam() == SnapshotBaseline::PeerRotationBlockedAfterPruning ? 660 : 420;
-    }
+    int GetTestCaseTimeoutSecs() const override { return 420; }
 };
 
 }  // namespace
@@ -259,132 +245,56 @@ TEST_F(SubmasterSnapshotPeerRpcTest, ReadsMultipleSlicesAndRejectsWrongArtifactS
     EXPECT_EQ(fallback->second, legacy->second);
 }
 
-TEST_F(SubmasterSnapshotPeerRpcTest, RetentionRejectsExpiredLeaseAndChangedPointer) {
-    constexpr uint32_t partition = 3;
+void SubmasterSnapshotSingleMasterTest::VerifySnapshotRotation(
+    bool expect_floor, const std::filesystem::path& disk) {
+    ASSERT_TRUE(EnsureClient()) << clientError();
+    constexpr uint32_t partition = 0;
     const auto& ns = cluster().ns();
-    const auto stream = PartitionOpLogSourceId(partition);
-    const auto root = ha::BuildBatchOpLogSnapshotRoot(ns, stream);
-    const auto source = MasterId(0);
-    const auto recipient = MasterId(1);
+    const auto source = PartitionOpLogSourceId(partition);
+    const auto latest_key = LatestKey(partition);
+    const auto fallback_key = ha::BuildBatchOpLogSnapshotFallbackKey(ns, source);
+    const auto floor_key = ha::BuildBatchOpLogSnapshotCompactionFloorKey(ns, source);
+    ASSERT_EQ(LoadMasters().size(), 1u);
 
-    SnapshotMaintenanceLease previous(ns, stream);
-    ST_ASSERT_OK(previous.Acquire());
-    const auto expired_token = previous.owner_token();
-    const auto id = "1-" + expired_token;
-    LocalFileSnapshotObjectStore disk(SnapshotDisk(0).string());
-    StandbyMetadataStore metadata;
-    const auto descriptor = BatchOpLogSnapshotWriter(disk).WriteMaterialized(
-        metadata, {1, 1}, 1, {}, root, id, 4, 1);
-    ASSERT_TRUE(descriptor) << descriptor.error();
-    EtcdHaKvBackend backend;
-    ST_ASSERT_OK(BatchOpLogSnapshotPublisher(backend, ns, stream)
-                     .Publish(previous, *descriptor));
-    ST_ASSERT_OK(previous.Release());
-
-    SnapshotMaintenanceLease current(ns, stream);
-    ST_ASSERT_OK(current.Acquire());
-    ASSERT_NE(current.owner_token(), expired_token);
-    cvm::InterMasterRpcClient rpc;
-    rpc.UpdateMembers(LoadMasters());
-    const auto peer_descriptor = SnapshotDisk(1) /
-        ha::BuildBatchOpLogSnapshotDescriptorKey(root, id);
-    ASSERT_FALSE(std::filesystem::exists(peer_descriptor));
-    const auto expired = rpc.RetainPartitionSnapshots(
-        recipient, ns, partition, source, expired_token, *descriptor, {});
-    ASSERT_FALSE(expired);
-    EXPECT_EQ(expired.error(), ErrorCode::ETCD_TRANSACTION_FAIL);
-
-    const auto replacement_id = "2-" + current.owner_token();
-    const auto replacement = BatchOpLogSnapshotWriter(disk).WriteMaterialized(
-        metadata, {2, 2}, 1, {}, root, replacement_id, 4, 2);
-    ASSERT_TRUE(replacement) << replacement.error();
-    std::optional<std::string> fallback;
-    ST_ASSERT_OK(BatchOpLogSnapshotPublisher(backend, ns, stream)
-                     .Publish(current, *replacement, &fallback));
-    ASSERT_EQ(fallback, *descriptor);
-    const auto obsolete = rpc.RetainPartitionSnapshots(
-        recipient, ns, partition, source, current.owner_token(), *descriptor, {});
-    ASSERT_FALSE(obsolete);
-    EXPECT_EQ(obsolete.error(), ErrorCode::ETCD_TRANSACTION_FAIL);
-    EXPECT_FALSE(std::filesystem::exists(peer_descriptor));
-
-    const auto retained = rpc.RetainPartitionSnapshots(
-        recipient, ns, partition, source, current.owner_token(), *replacement, *fallback);
-    ASSERT_TRUE(retained) << toString(retained.error());
-    EXPECT_TRUE(*retained);
-    EXPECT_TRUE(std::filesystem::is_regular_file(peer_descriptor));
-    EXPECT_TRUE(std::filesystem::is_regular_file(SnapshotDisk(1) /
-        ha::BuildBatchOpLogSnapshotDescriptorKey(root, replacement_id)));
-    EXPECT_EQ(EtcdGet(LatestKey(partition)), *replacement);
-    EXPECT_TRUE(EtcdGet(ha::BuildBatchOpLogSnapshotCompactionFloorKey(ns, stream)).empty());
-    ST_ASSERT_OK(current.Release());
+    std::string previous;
+    uint64_t previous_batch = 0;
+    for (int rotation = 0; rotation < 3; ++rotation) {
+        const auto key = NewKeyOnPartition(partition);
+        ASSERT_FALSE(key.empty());
+        ASSERT_EQ(Put(key, "snapshot-" + std::to_string(rotation)), ErrorCode::OK);
+        std::string published;
+        uint64_t published_batch = 0;
+        std::string manifest_key;
+        const auto expected_floor =
+            expect_floor && previous_batch != 0 ? std::to_string(previous_batch) : "";
+        ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
+            published = EtcdGet(latest_key);
+            const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(published);
+            if (!descriptor || descriptor->last_included_batch_id <= previous_batch ||
+                EtcdGet(fallback_key) != previous ||
+                EtcdGet(floor_key) != expected_floor) {
+                return false;
+            }
+            published_batch = descriptor->last_included_batch_id;
+            manifest_key = descriptor->manifest_key;
+            return SnapshotJobIsRetired(partition);
+        }, 90000)) << DescribePartition(partition);
+        EXPECT_TRUE(std::filesystem::is_regular_file(disk / manifest_key));
+        EXPECT_TRUE(WaitGetEquals(key, "snapshot-" + std::to_string(rotation)));
+        if (!expect_floor && previous_batch != 0) {
+            EXPECT_FALSE(EtcdGet(BuildBatchRecordKey(ns, previous_batch, source)).empty());
+        }
+        previous = std::move(published);
+        previous_batch = published_batch;
+    }
 }
 
-TEST_F(SubmasterSnapshotPeerRpcTest, StagedSnapshotLeavesPublishedPairIntact) {
-    constexpr uint32_t partition = 3;
-    const auto& ns = cluster().ns();
-    const auto stream = PartitionOpLogSourceId(partition);
-    const auto root = ha::BuildBatchOpLogSnapshotRoot(ns, stream);
-    const auto fallback_key = ha::BuildBatchOpLogSnapshotFallbackKey(ns, stream);
-    const auto floor_key = ha::BuildBatchOpLogSnapshotCompactionFloorKey(ns, stream);
-    LocalFileSnapshotObjectStore disk(SnapshotDisk(0).string());
-    StandbyMetadataStore metadata;
-    BatchOpLogSnapshotWriter writer(disk);
-    EtcdHaKvBackend backend;
-    BatchOpLogSnapshotPublisher publisher(backend, ns, stream);
-    cvm::InterMasterRpcClient rpc;
-    rpc.UpdateMembers(LoadMasters());
-    std::string published;
-    for (uint64_t batch = 1; batch <= 2; ++batch) {
-        SnapshotMaintenanceLease lease(ns, stream);
-        ST_ASSERT_OK(lease.Acquire());
-        const auto id = std::to_string(batch) + "-" + lease.owner_token();
-        const auto descriptor = writer.WriteMaterialized(metadata, {batch, batch}, 1,
-                                                         {}, root, id, 4, 1);
-        ASSERT_TRUE(descriptor) << descriptor.error();
-        ST_ASSERT_OK(publisher.Publish(lease, *descriptor));
-        published = *descriptor;
-        if (batch == 2) {
-            const auto retained = rpc.RetainPartitionSnapshots(
-                MasterId(1), ns, partition, MasterId(0), lease.owner_token(),
-                published, EtcdGet(fallback_key));
-            ASSERT_TRUE(retained) << toString(retained.error());
-            ASSERT_TRUE(*retained);
-            BatchOpLogPruningCoordinator pruner(backend, disk, ns, root, stream);
-            ST_ASSERT_OK(pruner.Run(lease, {}, batch, {}, false));
-        }
-        ST_ASSERT_OK(lease.Release());
-    }
-    ASSERT_EQ(EtcdGet(floor_key), "1");
-    const auto fallback = EtcdGet(fallback_key);
-    const auto old_latest = ha::DecodeBatchOpLogSnapshotDescriptor(published);
-    const auto old_fallback = ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
-    ASSERT_TRUE(old_latest && old_fallback);
+TEST_F(SubmasterSnapshotSingleMasterTest, RotatesWithAnExistingFloorWithoutPeers) {
+    ASSERT_NO_FATAL_FAILURE(VerifySnapshotRotation(true, SnapshotDirectory()));
+}
 
-    SnapshotMaintenanceLease lease(ns, stream);
-    ST_ASSERT_OK(lease.Acquire());
-    const auto id = "3-" + lease.owner_token();
-    const auto pending = writer.WriteMaterialized(metadata, {3, 3}, 1, {}, root, id, 4, 2);
-    ASSERT_TRUE(pending) << pending.error();
-    const auto stage = [&](const std::string& pointer) {
-        return rpc.StagePartitionSnapshot(MasterId(1), ns, partition, MasterId(0),
-                                          lease.owner_token(), pointer);
-    };
-    const auto path = SnapshotDisk(1) / ha::BuildBatchOpLogSnapshotDescriptorKey(root, id);
-    const auto belongs_to_old_lease = stage(published);
-    ASSERT_FALSE(belongs_to_old_lease);
-    EXPECT_EQ(belongs_to_old_lease.error(), ErrorCode::INVALID_PARAMS);
-    EXPECT_FALSE(std::filesystem::exists(path));
-    const auto staged = stage(*pending);
-    ASSERT_TRUE(staged) << toString(staged.error());
-    EXPECT_TRUE(*staged);
-    EXPECT_TRUE(std::filesystem::is_regular_file(path));
-    EXPECT_TRUE(std::filesystem::is_regular_file(SnapshotDisk(1) / old_latest->manifest_key));
-    EXPECT_TRUE(std::filesystem::is_regular_file(SnapshotDisk(1) / old_fallback->manifest_key));
-    EXPECT_EQ(EtcdGet(LatestKey(partition)), published);
-    EXPECT_EQ(EtcdGet(fallback_key), fallback);
-    EXPECT_EQ(EtcdGet(floor_key), "1");
-    ST_ASSERT_OK(lease.Release());
+TEST_F(SubmasterPrivateSnapshotDiskTest, RotatesLocalSnapshotsWhileKeepingOpLog) {
+    ASSERT_NO_FATAL_FAILURE(VerifySnapshotRotation(false, SnapshotDisk(0)));
 }
 
 TEST_F(SubmasterSnapshotFloorFenceTest,
@@ -481,7 +391,7 @@ TEST_F(SubmasterSnapshotFloorFenceTest,
 #endif
 }
 
-TEST_F(SubmasterSnapshotRestartTest, RecoversPartitionsFromPeersBeforeBusinessRpcStarts) {
+TEST_F(SubmasterSnapshotRestartTest, RestoresPartitionsFromSharedStoreAfterRestart) {
     ASSERT_TRUE(EnsureClient()) << clientError();
     ASSERT_EQ(cluster().CvmPost(0, "/rebalance/pause").status, 200);
 
@@ -503,12 +413,10 @@ TEST_F(SubmasterSnapshotRestartTest, RecoversPartitionsFromPeersBeforeBusinessRp
         ASSERT_EQ(Put(keys[i], "restart-" + std::to_string(i)), ErrorCode::OK);
     }
     ASSERT_NE(owners[0], owners[1]);
-    std::array<std::filesystem::path, 2> roots;
     for (size_t i = 0; i < partitions.size(); ++i) {
         const auto partition = partitions[i];
         const auto stream = PartitionOpLogSourceId(partition);
         const auto floor_key = ha::BuildBatchOpLogSnapshotCompactionFloorKey(ns, stream);
-        roots[i] = ha::BuildBatchOpLogSnapshotRoot(ns, stream);
         std::string original;
         ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
             original = EtcdGet(LatestKey(partition));
@@ -541,53 +449,16 @@ TEST_F(SubmasterSnapshotRestartTest, RecoversPartitionsFromPeersBeforeBusinessRp
     ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return LoadMasters().empty(); },
                                                 kDefaultWaitMs));
 
-    // Each owner can recover its partition only from the other owner's disk.
     for (size_t i = 0; i < partitions.size(); ++i) {
-        std::filesystem::path source;
-        for (uint32_t index = 0; index < cluster().MasterCount(); ++index) {
-            const auto disk = SnapshotDisk(index);
-            const auto root = disk / roots[i];
-            const auto saved = root.string() + ".saved";
-            if (std::filesystem::is_regular_file(disk / manifests[i])) source = saved;
-            if (std::filesystem::exists(root)) std::filesystem::rename(root, saved);
-            const auto checkpoints = disk / "checkpoints";
-            if (std::filesystem::exists(checkpoints)) {
-                std::filesystem::rename(checkpoints, checkpoints.string() + ".saved");
-            }
-        }
-        ASSERT_FALSE(source.empty());
-        const auto destination = SnapshotDisk(owners[1 - i]) / roots[i];
-        std::filesystem::create_directories(destination.parent_path());
-        std::filesystem::copy(source, destination, std::filesystem::copy_options::recursive);
-        ASSERT_TRUE(std::filesystem::is_regular_file(
-            SnapshotDisk(owners[1 - i]) / manifests[i]));
-        EXPECT_FALSE(std::filesystem::exists(SnapshotDisk(owners[i]) / manifests[i]));
+        ASSERT_TRUE(std::filesystem::is_regular_file(SnapshotDirectory() / manifests[i]));
     }
-
     ASSERT_TRUE(cluster().RestartMaster(owners[0])) << cluster().LastFailure();
-    ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
-        return cluster().MasterLogContains(
-            owners[0], "event=partition_startup_recovery_pending");
-    }, kDefaultWaitMs)) << cluster().MasterLog(owners[0]);
-    EXPECT_TRUE(cluster().IsMasterAlive(owners[0]));
-    EXPECT_FALSE(cluster().CheckPortListening("127.0.0.1", cluster().master(owners[0]).rpcPort));
-    cvm::InterMasterRpcClient rpc;
-    const auto first_member = LoadMasters();
-    ASSERT_EQ(first_member.size(), 1u);
-    ASSERT_GT(first_member.front().snapshot_rpc_port, 0u);
-    rpc.UpdateMembers(first_member);
-    EXPECT_TRUE(rpc.ReadPartitionSnapshot(MasterId(owners[0]), ns, partitions[1],
-                                          manifests[1], 0, 64));
-
     ASSERT_TRUE(cluster().RestartMaster(owners[1])) << cluster().LastFailure();
     for (size_t i = 0; i < partitions.size(); ++i) {
         ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
             const auto health = cluster().AdminHealthOf(owners[i]);
             return health.parsed && health.serviceReady;
         }, 90000)) << cluster().MasterLog(owners[i]);
-        EXPECT_TRUE(cluster().MasterLogContains(
-            owners[i], "stream=" + PartitionOpLogSourceId(partitions[i]) +
-                           " peer=" + MasterId(owners[1 - i]) + " "));
         const auto after = LoadPartition(partitions[i]);
         ASSERT_TRUE(after);
         EXPECT_EQ(after->primary_id, assignments[i].primary_id);
@@ -788,14 +659,6 @@ TEST_P(SubmasterSnapshotRecoveryTest,
     (void)EtcdGet(first_batch, &found);
     ASSERT_TRUE(found);
 
-    const bool retention_recovers = GetParam() == SnapshotBaseline::PeerRetentionRecovers;
-    const bool retention_unavailable = retention_recovers ||
-        GetParam() == SnapshotBaseline::PeerRetentionUnavailable;
-    std::vector<std::filesystem::path> offline_disks;
-    if (retention_unavailable) {
-        ASSERT_NO_FATAL_FAILURE(HidePeerDisks(victim, offline_disks));
-    }
-
     const auto suffix_key = NewKeyOnPartition(partition_id);
     ASSERT_FALSE(suffix_key.empty());
     ASSERT_EQ(Put(suffix_key, "after-baseline"), ErrorCode::OK);
@@ -811,8 +674,7 @@ TEST_P(SubmasterSnapshotRecoveryTest,
                 latest->last_included_batch_id <=
                     first->last_included_batch_id ||
                 EtcdGet(fallback_key) != first_raw ||
-                (!retention_unavailable && EtcdGet(floor_key) !=
-                    std::to_string(first->last_included_batch_id))) {
+                EtcdGet(floor_key) != std::to_string(first->last_included_batch_id)) {
                 return false;
             }
             latest_batch = latest->last_included_batch_id;
@@ -820,57 +682,6 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         },
         90000, 500))
         << DescribePartition(partition_id);
-    if (retention_unavailable) {
-        EXPECT_TRUE(EtcdGet(floor_key).empty());
-        EXPECT_FALSE(EtcdGet(first_batch).empty());
-        EXPECT_TRUE(cluster().MasterLogContains(victim,
-            "event=partition_snapshot_retention_deferred partition_id=0 reason=no_peer_copy"));
-        if (retention_recovers) {
-            ASSERT_NO_FATAL_FAILURE(RestorePeerDisks(offline_disks));
-            const auto final_key = NewKeyOnPartition(partition_id);
-            ASSERT_FALSE(final_key.empty());
-            ASSERT_EQ(Put(final_key, "after-peer-disks-return"), ErrorCode::OK);
-            const auto previous = ha::DecodeBatchOpLogSnapshotDescriptor(latest_raw);
-            ASSERT_TRUE(previous);
-            std::string retained_manifest;
-            ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
-                const auto final = ha::DecodeBatchOpLogSnapshotDescriptor(EtcdGet(latest_key));
-                if (!final || final->last_included_batch_id <= latest_batch ||
-                    EtcdGet(fallback_key) != latest_raw ||
-                    EtcdGet(floor_key) != std::to_string(latest_batch) ||
-                    !SnapshotJobIsRetired(partition_id)) return false;
-                retained_manifest = final->manifest_key;
-                return true;
-            }, 90000, 500)) << DescribePartition(partition_id);
-            const auto has_pair = [&](const auto& disk) {
-                return std::filesystem::is_regular_file(disk / retained_manifest) &&
-                       std::filesystem::is_regular_file(disk / previous->manifest_key);
-            };
-            EXPECT_TRUE(has_pair(SnapshotDisk(victim)));
-            EXPECT_TRUE(std::any_of(offline_disks.begin(), offline_disks.end(), has_pair));
-            const auto after = LoadPartition(partition_id);
-            ASSERT_TRUE(after);
-            EXPECT_EQ(after->primary_id, before->primary_id);
-            EXPECT_EQ(after->epoch, before->epoch);
-            EXPECT_EQ(after->cold_epoch, before->cold_epoch);
-            EXPECT_TRUE(WaitGetEquals(first_key, "baseline"));
-            EXPECT_TRUE(WaitGetEquals(suffix_key, "after-baseline"));
-            EXPECT_TRUE(WaitGetEquals(final_key, "after-peer-disks-return"));
-            return;
-        }
-        cluster().KillMaster(victim);
-        ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
-            const auto assignment = LoadPartition(partition_id);
-            return assignment && assignment->primary_id != before->primary_id &&
-                   assignment->state == static_cast<int32_t>(cvm::PartitionState::kStable);
-        }, kDefaultWaitMs)) << DescribePartition(partition_id);
-        const auto after = LoadPartition(partition_id);
-        ASSERT_TRUE(after);
-        EXPECT_EQ(after->cold_epoch, before->cold_epoch);
-        EXPECT_TRUE(WaitGetEquals(first_key, "baseline"));
-        EXPECT_TRUE(WaitGetEquals(suffix_key, "after-baseline"));
-        return;
-    }
     ASSERT_TRUE(cluster().WaitForExpectedResult(
         [&] {
             (void)EtcdGet(first_batch, &found);
@@ -880,48 +691,6 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         << "committed compaction floor was not pruned";
     (void)EtcdGet(BuildBatchRecordKey(ns, latest_batch, source), &found);
     ASSERT_TRUE(found) << "pruning removed the suffix required by fallback";
-
-    if (GetParam() == SnapshotBaseline::PeerRotationBlockedAfterPruning) {
-        const auto floor_before = EtcdGet(floor_key);
-        ASSERT_EQ(floor_before, std::to_string(first->last_included_batch_id));
-        ASSERT_NO_FATAL_FAILURE(HidePeerDisks(victim, offline_disks));
-        const auto during_key = NewKeyOnPartition(partition_id);
-        ASSERT_FALSE(during_key.empty());
-        ASSERT_EQ(Put(during_key, "durable-during-peer-disk-outage"), ErrorCode::OK);
-        ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
-            return cluster().MasterLogContains(victim,
-                "event=partition_snapshot_publish_deferred partition_id=0 reason=peer_stage_failed") &&
-                cluster().MasterLogContains(victim, "Partition snapshot job exhausted, partition_id=0");
-        }, 90000, 500)) << DescribePartition(partition_id);
-        EXPECT_GT(DurableBatchId(partition_id).value_or(0), latest_batch);
-        EXPECT_EQ(EtcdGet(latest_key), latest_raw);
-        EXPECT_EQ(EtcdGet(fallback_key), first_raw);
-        EXPECT_EQ(EtcdGet(floor_key), floor_before);
-
-        ASSERT_NO_FATAL_FAILURE(RestorePeerDisks(offline_disks));
-        std::string next_manifest;
-        ASSERT_TRUE(cluster().WaitForExpectedResult([&] {
-            const auto next = ha::DecodeBatchOpLogSnapshotDescriptor(EtcdGet(latest_key));
-            if (!next || next->last_included_batch_id <= latest_batch ||
-                EtcdGet(fallback_key) != latest_raw ||
-                EtcdGet(floor_key) != std::to_string(latest_batch) ||
-                !SnapshotJobIsRetired(partition_id)) return false;
-            next_manifest = next->manifest_key;
-            return true;
-        }, 120000, 500)) << DescribePartition(partition_id);
-        EXPECT_TRUE(std::any_of(offline_disks.begin(), offline_disks.end(), [&](const auto& disk) {
-            return std::filesystem::is_regular_file(disk / next_manifest);
-        }));
-        const auto after = LoadPartition(partition_id);
-        ASSERT_TRUE(after);
-        EXPECT_EQ(after->primary_id, before->primary_id);
-        EXPECT_EQ(after->epoch, before->epoch);
-        EXPECT_EQ(after->cold_epoch, before->cold_epoch);
-        EXPECT_TRUE(WaitGetEquals(first_key, "baseline"));
-        EXPECT_TRUE(WaitGetEquals(suffix_key, "after-baseline"));
-        EXPECT_TRUE(WaitGetEquals(during_key, "durable-during-peer-disk-outage"));
-        return;
-    }
 
     // Hold the maintenance lease so the tail remains OpLog-only until takeover.
     SnapshotMaintenanceLease hold_snapshot(ns, source);
@@ -937,58 +706,6 @@ TEST_P(SubmasterSnapshotRecoveryTest,
     auto expected_epoch = before->epoch + 1;
     auto expected_cold_epoch = before->cold_epoch;
     std::string cold_key;
-    int receiver = -1;
-    int snapshot_peer = -1;
-    std::string expected_snapshot;
-    if (UsesIndependentDisks()) {
-        const auto latest = ha::DecodeBatchOpLogSnapshotDescriptor(latest_raw);
-        ASSERT_TRUE(latest);
-        ASSERT_TRUE(std::filesystem::is_regular_file(SnapshotDisk(victim) / latest->manifest_key));
-        for (uint32_t index = 0; index < cluster().MasterCount(); ++index) {
-            if (index == static_cast<uint32_t>(victim)) continue;
-            const auto disk = SnapshotDisk(index);
-            if (std::filesystem::is_regular_file(disk / latest->manifest_key)) {
-                ASSERT_EQ(snapshot_peer, -1);
-                snapshot_peer = index;
-                ASSERT_TRUE(std::filesystem::is_regular_file(disk / first->manifest_key));
-            } else {
-                ASSERT_EQ(receiver, -1);
-                receiver = index;
-                EXPECT_FALSE(std::filesystem::exists(disk / first->manifest_key));
-            }
-        }
-        ASSERT_GE(receiver, 0);
-        ASSERT_GE(snapshot_peer, 0);
-        expected_snapshot = latest->snapshot_id;
-        if (GetParam() == SnapshotBaseline::PeerFallback) {
-            const auto manifest = SnapshotDisk(snapshot_peer) / latest->manifest_key;
-            auto corrupted = manifest;
-            corrupted += ".unavailable";
-            std::filesystem::rename(manifest, corrupted);
-            expected_snapshot = first->snapshot_id;
-        } else if (GetParam() == SnapshotBaseline::PeerCorruptChunk) {
-            const auto disk = SnapshotDisk(snapshot_peer);
-            std::string manifest_bytes;
-            LocalFileSnapshotObjectStore store(disk.string());
-            ASSERT_TRUE(store.DownloadString(latest->manifest_key, manifest_bytes));
-            const auto manifest = ha::DecodeBatchOpLogSnapshotManifest(manifest_bytes);
-            ASSERT_TRUE(manifest);
-            ASSERT_FALSE(manifest->object_chunks.empty());
-            const auto path = disk / manifest->object_chunks.front().key;
-            const auto size = std::filesystem::file_size(path);
-            ASSERT_EQ(size, manifest->object_chunks.front().stored_size);
-            std::fstream chunk(path, std::ios::binary | std::ios::in | std::ios::out);
-            char byte = 0;
-            ASSERT_TRUE(chunk.get(byte));
-            chunk.seekp(0);
-            ASSERT_TRUE(chunk.put(static_cast<char>(byte ^ 1)));
-            chunk.close();
-            ASSERT_TRUE(chunk.good());
-            EXPECT_EQ(std::filesystem::file_size(path), size);
-            EXPECT_EQ(EtcdGet(latest_key), latest_raw);
-            expected_snapshot = first->snapshot_id;
-        }
-    }
     if (GetParam() == SnapshotBaseline::InvalidDescriptor) {
         ASSERT_EQ(EtcdHelper::TxnCompareAndPut(
                       {{latest_key, EtcdHelper::TxnCompareKind::kValueEquals,
@@ -1010,6 +727,21 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         std::filesystem::rename(newest_manifest, hidden);
         EXPECT_EQ(EtcdGet(latest_key), latest_raw);
         EXPECT_EQ(EtcdGet(fallback_key), first_raw);
+    } else if (GetParam() == SnapshotBaseline::CorruptChunk) {
+        const auto latest = ha::DecodeBatchOpLogSnapshotDescriptor(latest_raw);
+        ASSERT_TRUE(latest);
+        LocalFileSnapshotObjectStore store(SnapshotDirectory().string());
+        std::string bytes;
+        ASSERT_TRUE(store.DownloadString(latest->manifest_key, bytes));
+        const auto manifest = ha::DecodeBatchOpLogSnapshotManifest(bytes);
+        ASSERT_TRUE(manifest);
+        ASSERT_FALSE(manifest->object_chunks.empty());
+        const auto& key = manifest->object_chunks.front().key;
+        std::vector<uint8_t> chunk;
+        ASSERT_TRUE(store.DownloadBuffer(key, chunk));
+        ASSERT_FALSE(chunk.empty());
+        chunk.front() ^= 1;
+        ASSERT_TRUE(store.UploadBuffer(key, chunk));
     } else if (GetParam() == SnapshotBaseline::ColdCursor) {
         // TC-D14. Leave earlier artifacts and descriptors in place and
         // install a cold baseline past both before crashing the owner.
@@ -1072,13 +804,6 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         << DescribePartition(partition_id);
     const auto after = LoadPartition(partition_id);
     ASSERT_TRUE(after.has_value());
-    if (UsesIndependentDisks()) {
-        ASSERT_EQ(after->primary_id, MasterId(receiver));
-        EXPECT_TRUE(cluster().IsMasterAlive(snapshot_peer));
-        EXPECT_TRUE(cluster().MasterLogContains(receiver,
-            "event=partition_snapshot_pulled namespace=" + ns + " stream=" + source +
-            " peer=" + MasterId(snapshot_peer) + " snapshot_id=" + expected_snapshot));
-    }
     EXPECT_EQ(after->epoch, expected_epoch);
     EXPECT_EQ(after->cold_epoch, expected_cold_epoch);
     if (cold_key.empty()) {
@@ -1091,7 +816,7 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         EXPECT_EQ(Exists(suffix_key), ErrorCode::OBJECT_NOT_FOUND);
         EXPECT_EQ(Exists(tail_key), ErrorCode::OBJECT_NOT_FOUND);
     }
-    if (GetParam() == SnapshotBaseline::PeerLatest) {
+    if (GetParam() == SnapshotBaseline::Latest) {
         const auto fresh = NewKeyOnPartition(partition_id);
         ASSERT_FALSE(fresh.empty());
         const auto store = AddWriteStore("default", after->primary_id);
@@ -1099,10 +824,10 @@ TEST_P(SubmasterSnapshotRecoveryTest,
         const auto durable_before = DurableBatchId(partition_id);
         ASSERT_TRUE(durable_before);
         ASSERT_TRUE(cluster().WaitForExpectedResult(
-            [&] { return PutOnSegment(fresh, "after-peer-takeover",
+            [&] { return PutOnSegment(fresh, "after-snapshot-takeover",
                                       store->segment) == ErrorCode::OK; },
             kDefaultWaitMs, 500));
-        EXPECT_TRUE(WaitGetEquals(fresh, "after-peer-takeover"));
+        EXPECT_TRUE(WaitGetEquals(fresh, "after-snapshot-takeover"));
         EXPECT_TRUE(cluster().WaitForExpectedResult(
             [&] { return DurableBatchId(partition_id) > durable_before; },
             kDefaultWaitMs));
@@ -1115,12 +840,7 @@ INSTANTIATE_TEST_SUITE_P(SnapshotBaselines, SubmasterSnapshotRecoveryTest,
                                            SnapshotBaseline::InvalidDescriptor,
                                            SnapshotBaseline::MissingManifest,
                                            SnapshotBaseline::ColdCursor,
-                                           SnapshotBaseline::PeerLatest,
-                                           SnapshotBaseline::PeerFallback,
-                                           SnapshotBaseline::PeerCorruptChunk,
-                                           SnapshotBaseline::PeerRetentionUnavailable,
-                                           SnapshotBaseline::PeerRetentionRecovers,
-                                           SnapshotBaseline::PeerRotationBlockedAfterPruning),
+                                           SnapshotBaseline::CorruptChunk),
                          [](const ::testing::TestParamInfo<SnapshotBaseline>& info) {
                              switch (info.param) {
                                  case SnapshotBaseline::Latest: return "Latest";
@@ -1130,18 +850,8 @@ INSTANTIATE_TEST_SUITE_P(SnapshotBaselines, SubmasterSnapshotRecoveryTest,
                                      return "FallbackAfterMissingManifest";
                                  case SnapshotBaseline::ColdCursor:
                                      return "ColdCursorRejectsEarlierSnapshots";
-                                 case SnapshotBaseline::PeerLatest:
-                                     return "IndependentDisksPullLatestAfterPublisherCrash";
-                                 case SnapshotBaseline::PeerFallback:
-                                     return "IndependentDisksPullFallbackAfterPublisherCrash";
-                                 case SnapshotBaseline::PeerCorruptChunk:
-                                     return "IndependentDisksRejectCorruptPeerChunk";
-                                 case SnapshotBaseline::PeerRetentionUnavailable:
-                                     return "PeerDisksUnavailablePreservesOpLog";
-                                 case SnapshotBaseline::PeerRetentionRecovers:
-                                     return "PeerDiskRecoveryResumesRetentionAndPruning";
-                                 case SnapshotBaseline::PeerRotationBlockedAfterPruning:
-                                     return "PeerOutageAfterPruningPreservesPublishedPair";
+                                 case SnapshotBaseline::CorruptChunk:
+                                     return "FallbackAfterCorruptChunk";
                              }
                              return "Unknown";
                          });

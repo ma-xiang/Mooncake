@@ -14,6 +14,7 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <string_view>
 #include <sys/syscall.h>
 #include <thread>
 #include <type_traits>
@@ -53,6 +54,15 @@
 namespace mooncake {
 
 namespace {
+
+void LogMasterRpcFailure(std::string_view method, ErrorCode error,
+                         std::string_view detail) {
+    static logging::LogThrottle throttle;
+    if (throttle.TryAcquire(std::chrono::minutes(1))) {
+        LOG(ERROR) << "Master RPC failed method=" << method
+                   << " error=" << toString(error) << " detail=" << detail;
+    }
+}
 
 std::optional<uint16_t> ParsePartitionId(const std::string& partition_id,
                                          uint16_t count) {
@@ -669,7 +679,8 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
                 });
             pool_send.End(ret.has_value() ? 0 : -1);
             if (!ret.has_value()) {
-                LOG(ERROR) << "Client not available";
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    ErrorCode::RPC_FAIL, "client unavailable");
                 co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
             }
             SpDiag::PerfPoint response_wait(PerfKey::SD_RPC_RESPONSE_WAIT,
@@ -678,12 +689,12 @@ tl::expected<ReturnType, ErrorCode> MasterClient::invoke_rpc_with_client_pool(
             auto result = co_await std::move(ret.value());
             response_wait.End(result ? 0 : -1);
             if (!result) {
-                if (result.error().code == coro_rpc::errc::timed_out) {
-                    LOG(ERROR) << "RPC call timed out: " << result.error().msg;
-                    co_return tl::make_unexpected(ErrorCode::RPC_TIMEOUT);
-                }
-                LOG(ERROR) << "RPC call failed: " << result.error().msg;
-                co_return tl::make_unexpected(ErrorCode::RPC_FAIL);
+                const auto error = result.error().code == coro_rpc::errc::timed_out
+                                       ? ErrorCode::RPC_TIMEOUT
+                                       : ErrorCode::RPC_FAIL;
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    error, result.error().msg);
+                co_return tl::make_unexpected(error);
             }
             if (metrics_) {
                 auto end_time = std::chrono::steady_clock::now();
@@ -781,7 +792,8 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                         .count();
             }
             if (!ret.has_value()) {
-                LOG(ERROR) << "Client not available";
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    ErrorCode::RPC_FAIL, "client unavailable");
                 co_return std::vector<tl::expected<ResultType, ErrorCode>>(
                     input_size, tl::make_unexpected(ErrorCode::RPC_FAIL));
             }
@@ -805,7 +817,8 @@ std::vector<tl::expected<ResultType, ErrorCode>> MasterClient::invoke_batch_rpc(
                     (result.error().code == coro_rpc::errc::timed_out)
                         ? ErrorCode::RPC_TIMEOUT
                         : ErrorCode::RPC_FAIL;
-                LOG(ERROR) << "Batch RPC call failed: " << result.error().msg;
+                LogMasterRpcFailure(RpcNameTraits<ServiceMethod>::value,
+                                    err_code, result.error().msg);
                 std::vector<tl::expected<ResultType, ErrorCode>> error_results;
                 error_results.reserve(input_size);
                 for (size_t i = 0; i < input_size; ++i) {
@@ -1797,16 +1810,6 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
     if (switch_err != ErrorCode::OK) {
         timer.LogResponse("error_code=", switch_err);
         pt_total.End(-1);
-        if (breakdown_log)
-            MC_LOG(INFO)
-                << "query_rpc_breakdown key[" << object_key << "] switch_us["
-                << switch_us << "] rpc_first_us[0]"
-                << "] total_us["
-                << std::chrono::duration_cast<std::chrono::microseconds>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count()
-                << "] retry_count[0] backoff_count[0] status[switch_fail_"
-                << static_cast<int>(switch_err) << "]";
         return tl::make_unexpected(switch_err);
     }
 
@@ -1819,13 +1822,9 @@ tl::expected<GetReplicaListResponse, ErrorCode> MasterClient::GetReplicaList(
             object_key, tenant_id, trace_id, client_id_);
     timer.LogResponseExpected(result);
 
-    if (breakdown_log) {
+    if (breakdown_log && result) {
         const char* status = "ok";
-        if (!result && timing.backoff_count > 0) {
-            status = "backoff_exhausted";
-        } else if (!result) {
-            status = "rpc_fail";
-        } else if (timing.retry_count > 0) {
+        if (timing.retry_count > 0) {
             status = "retry_ok";
         } else if (timing.backoff_count > 0) {
             status = "backoff_ok";
@@ -1880,8 +1879,6 @@ MasterClient::BatchGetReplicaList(const std::vector<std::string>& object_keys,
     auto groups = GroupKeysBySubmaster(object_keys, tenant_id);
     for (auto& [submaster, indices] : groups) {
         if (submaster.empty()) {
-            LOG(WARNING) << "BatchGetReplicaList: " << indices.size()
-                         << " key(s) have no submaster, marked unavailable";
             continue;
         }
         SwitchToSubmasterByAddress(submaster);

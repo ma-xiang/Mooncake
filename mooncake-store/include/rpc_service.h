@@ -33,28 +33,14 @@ class LocalFileSnapshotObjectStore;
 class PartitionSnapshotRpcService {
    public:
     PartitionSnapshotRpcService(const std::string& cluster_id,
-                                const std::string& master_id,
                                 LocalFileSnapshotObjectStore* store)
-        : cluster_id_(cluster_id), master_id_(master_id), store_(store) {}
+        : cluster_id_(cluster_id), store_(store) {}
 
     tl::expected<SnapshotObjectSlice, ErrorCode> Read(
         const std::string& cluster, uint32_t partition, const std::string& key,
         uint64_t offset, uint64_t length);
-    tl::expected<bool, ErrorCode> Retain(
-        const std::string& cluster, uint32_t partition, const std::string& source,
-        const std::string& token, const std::string& latest,
-        const std::string& fallback);
-    tl::expected<bool, ErrorCode> Stage(
-        const std::string& cluster, uint32_t partition, const std::string& source,
-        const std::string& token, const std::string& candidate);
-
    private:
-    tl::expected<bool, ErrorCode> CopyPartitionSnapshots(
-        const std::string& cluster, uint32_t partition, const std::string& source,
-        const std::string& token, const std::string& latest,
-        const std::string& fallback, bool staging);
     const std::string& cluster_id_;
-    const std::string& master_id_;
     LocalFileSnapshotObjectStore* store_;
 };
 
@@ -463,12 +449,6 @@ class WrappedMasterService {
     tl::expected<SnapshotObjectSlice, ErrorCode> InterMasterReadPartitionSnapshot(
         const std::string& cluster, uint32_t partition, const std::string& key,
         uint64_t offset, uint64_t length);
-    tl::expected<bool, ErrorCode> InterMasterRetainPartitionSnapshots(
-        const std::string& cluster, uint32_t partition, const std::string& source,
-        const std::string& token, const std::string& latest, const std::string& fallback);
-    tl::expected<bool, ErrorCode> InterMasterStagePartitionSnapshot(
-        const std::string& cluster, uint32_t partition, const std::string& source,
-        const std::string& token, const std::string& candidate);
     tl::expected<bool, ErrorCode> InterMasterEtcdOutage(
         const std::string& cluster, const std::string& master_id);
 

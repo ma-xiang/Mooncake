@@ -49,13 +49,6 @@ int64_t NowMs() {
         .count();
 }
 
-std::string_view SnapshotPeerHost(const cvm::MasterRegistration& member) {
-    if (!member.host_id.empty()) return member.host_id;
-    const auto colon = member.address.rfind(':');
-    return colon == std::string::npos ? std::string_view{}
-                                    : std::string_view(member.address).substr(0, colon);
-}
-
 }  // namespace
 
 PartitionOpLogReplica::PartitionOpLogReplica(std::string cluster,
@@ -399,7 +392,7 @@ ErrorCode PartitionOpLogReplica::PublishSnapshot(
     const cvm::PartitionAssign& assignment, const std::string& master_id,
     const cvm::PartitionSnapshotJob& job, const std::string& job_value,
     EtcdRevisionId executor_revision, size_t chunk_objects,
-    const std::function<bool()>& stop_requested) {
+    bool prune_snapshot_logs, const std::function<bool()>& stop_requested) {
     if (!store_ || !caught_up_ || cursor_.batch_id == 0 ||
         executor_revision <= 0 || job.executor_id != master_id) {
         return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
@@ -426,44 +419,43 @@ ErrorCode PartitionOpLogReplica::PublishSnapshot(
     if (err != ErrorCode::OK) {
         return err;
     }
-    std::vector<cvm::MasterRegistration> members;
-    // Keep the targets used by this publication on the same membership
-    // image as its registration fences, independent of the replay receiver.
-    std::optional<cvm::InterMasterRpcClient> publish_rpc;
-    if (snapshot_rpc_) publish_rpc.emplace();
-    const auto load_members = [&] {
-        ViewVersionId view_revision = 0;
-        const auto loaded = cvm::EtcdViewStore::LoadAllMasters(cluster_, members, view_revision);
-        if (loaded == ErrorCode::OK && publish_rpc) {
-            std::sort(members.begin(), members.end(), cvm::MasterRegistrationLess);
-            publish_rpc->UpdateMembers(members);
-        }
-        return loaded;
-    };
     const auto cancelled = [&] {
         return (stop_requested && stop_requested()) || !lease.IsHeld();
     };
-    const auto find_peer = [&](const auto& retain) -> const cvm::MasterRegistration* {
-        const auto self = std::find_if(members.begin(), members.end(),
-            [&](const auto& member) { return member.master_id == master_id; });
-        if (self == members.end()) return nullptr;
-        const auto self_host = SnapshotPeerHost(*self);
-        const auto peer = std::find_if(members.rbegin(), members.rend(), [&](const auto& member) {
-            const auto host = SnapshotPeerHost(member);
-            return !self_host.empty() && !host.empty() && host != self_host &&
-                   !cancelled() && retain(member.master_id);
-        });
-        return peer == members.rend() ? nullptr : &*peer;
-    };
-    uint64_t published_floor = 0;
-    if (snapshot_rpc_) {
-        err = OpLogBatchStorage(cluster_, backend_, source_).ReadCompactionFloor(published_floor);
-        if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) return err;
-        if (published_floor != 0) {
-            err = load_members();
-            if (err != ErrorCode::OK) return err;
-        }
+    std::vector<KvCompare> fences{
+        {assignment_key, KvCompareKind::kValueEquals, raw_assignment},
+        {cvm::MasterRegistrationKey(cluster_, job.leader_id),
+         KvCompareKind::kCreateRevisionEquals,
+         {},
+         job.leader_term}};
+    if (job.leader_id != master_id) {
+        fences.push_back({cvm::MasterRegistrationKey(cluster_, master_id),
+                          KvCompareKind::kCreateRevisionEquals, {},
+                          executor_revision});
     }
+
+    if (!prune_snapshot_logs) {
+        // Protect an existing recovery pair after logs have already been pruned.
+        const auto floor_key =
+            ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_, source_);
+        std::string floor;
+        err = backend_.Get(floor_key, floor);
+        if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            return err;
+        }
+        if (err == ErrorCode::OK && floor != "0") {
+            LOG(WARNING) << "event=partition_snapshot_publish_deferred namespace="
+                         << cluster_ << " partition_id=" << partition_id_
+                         << " reason=local_storage_with_compaction_floor"
+                         << " floor=" << floor;
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+        fences.push_back({floor_key, err == ErrorCode::OK
+                                         ? KvCompareKind::kValueEquals
+                                         : KvCompareKind::kKeyNotExists,
+                          std::move(floor)});
+    }
+
     const auto id =
         std::to_string(cursor_.batch_id) + "-" + lease.owner_token();
     BatchOpLogSnapshotWriter writer(*store_);
@@ -477,38 +469,10 @@ ErrorCode PartitionOpLogReplica::PublishSnapshot(
         return ErrorCode::INTERNAL_ERROR;
     }
 
-    std::vector<KvCompare> fences{
-        {assignment_key, KvCompareKind::kValueEquals, raw_assignment},
-        {cvm::MasterRegistrationKey(cluster_, job.leader_id),
-         KvCompareKind::kCreateRevisionEquals,
-         {},
-         job.leader_term}};
-    if (job.leader_id != master_id) {
-        fences.push_back({cvm::MasterRegistrationKey(cluster_, master_id),
-                          KvCompareKind::kCreateRevisionEquals, {},
-                          executor_revision});
-    }
     const auto remove_candidate = [&] {
         (void)store_->DeleteObjectsWithPrefix(
             ha::BuildBatchOpLogSnapshotArtifactPrefix(snapshot_root_, id));
     };
-    if (published_floor != 0) {
-        // Earlier batches may be gone. Keep the existing recovery pointers
-        // until another host has verified the candidate's artifacts.
-        const auto* staged = find_peer([&](const auto& peer) {
-            const auto result = publish_rpc->StagePartitionSnapshot(
-                peer, cluster_, partition_id_, master_id, lease.owner_token(), *descriptor);
-            return result && *result;
-        });
-        if (!staged) {
-            LOG(WARNING) << "event=partition_snapshot_publish_deferred partition_id="
-                         << partition_id_ << " reason=peer_stage_failed floor=" << published_floor;
-            remove_candidate();
-            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-        }
-        fences.push_back({cvm::MasterRegistrationKey(cluster_, staged->master_id),
-                          KvCompareKind::kCreateRevisionEquals, {}, staged->create_revision});
-    }
     if (cancelled()) {
         remove_candidate();
         return ErrorCode::ETCD_CTX_CANCELLED;
@@ -540,46 +504,19 @@ ErrorCode PartitionOpLogReplica::PublishSnapshot(
               << " leader_term=" << job.leader_term << " snapshot_id=" << id
               << " batch=" << cursor_.batch_id << " seq=" << cursor_.last_seq;
 
-    uint64_t max_floor = cursor_.batch_id;
-    if (published_floor == 0 && load_members() != ErrorCode::OK) {
-        return ErrorCode::OK;
-    }
-
-    bool can_prune = true;
-    if (publish_rpc) {
-        if (fallback && !RetainBatchOpLogSnapshot(*store_, *store_, snapshot_root_,
-                                                  *fallback, cancelled)) {
-            const auto copied = std::any_of(members.begin(), members.end(), [&](const auto& member) {
-                if (member.master_id == master_id) return false;
-                PeerSnapshotObjectStore peer(*publish_rpc, member.master_id, cluster_,
-                                             partition_id_, cancelled);
-                return RetainBatchOpLogSnapshot(peer, *store_, snapshot_root_, *fallback, cancelled);
-            });
-            if (!copied) {
-                LOG(WARNING) << "event=partition_snapshot_retention_deferred partition_id="
-                             << partition_id_ << " reason=fallback_unavailable";
-                can_prune = false;
-            }
-        }
-        const auto* retained = find_peer([&](const auto& peer) {
-            const auto result = publish_rpc->RetainPartitionSnapshots(
-                peer, cluster_, partition_id_, master_id, lease.owner_token(),
-                *descriptor, fallback.value_or(std::string{}));
-            return result && *result;
-        });
-        if (!retained) {
-            LOG(WARNING) << "event=partition_snapshot_retention_deferred partition_id="
-                         << partition_id_ << " reason=no_peer_copy";
-            can_prune = false;
-        } else {
-            fences.push_back({cvm::MasterRegistrationKey(cluster_, retained->master_id),
-                              KvCompareKind::kCreateRevisionEquals, {}, retained->create_revision});
-            LOG(INFO) << "event=partition_snapshot_retained namespace=" << cluster_
-                      << " partition_id=" << partition_id_ << " snapshot_id=" << id
-                      << " peer=" << retained->master_id;
-        }
+    uint64_t max_floor = prune_snapshot_logs ? cursor_.batch_id : 0;
+    std::vector<cvm::MasterRegistration> members;
+    const auto has_other_standby = std::any_of(
+        assignment.standby_ids.begin(), assignment.standby_ids.end(),
+        [&](const auto& standby) { return standby != master_id; });
+    ViewVersionId members_revision = 0;
+    if (max_floor != 0 && has_other_standby &&
+        cvm::EtcdViewStore::LoadAllMasters(cluster_, members, members_revision) !=
+            ErrorCode::OK) {
+        max_floor = 0;
     }
     for (const auto& sid : assignment.standby_ids) {
+        if (max_floor == 0) break;
         if (sid == master_id) continue;
         const auto member = std::find_if(members.begin(), members.end(),
             [&](const auto& candidate) { return candidate.master_id == sid; });
@@ -613,7 +550,7 @@ ErrorCode PartitionOpLogReplica::PublishSnapshot(
                           member->create_revision});
         fences.push_back({progress, KvCompareKind::kValueEquals, std::move(value)});
     }
-    if (can_prune) {
+    if (max_floor != 0) {
 #ifdef MOONCAKE_ENABLE_TEST_FAILPOINTS
         TestFailPoint::Wait("partition_snapshot_before_floor_" +
                             std::to_string(partition_id_));

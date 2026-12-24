@@ -50,7 +50,7 @@ class PartitionOpLogReplica {
                               const cvm::PartitionSnapshotJob& job,
                               const std::string& job_value,
                               EtcdRevisionId executor_revision,
-                              size_t chunk_objects,
+                              size_t chunk_objects, bool prune_snapshot_logs,
                               const std::function<bool()>& cancelled);
 
    private:

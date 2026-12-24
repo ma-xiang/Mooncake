@@ -95,15 +95,6 @@ class InterMasterRpcClient {
     tl::expected<SnapshotObjectSlice, ErrorCode> ReadPartitionSnapshot(
         const std::string& peer, const std::string& cluster, uint32_t partition,
         const std::string& key, uint64_t offset, uint64_t length);
-    tl::expected<bool, ErrorCode> RetainPartitionSnapshots(
-        const std::string& peer, const std::string& cluster, uint32_t partition,
-        const std::string& source, const std::string& token,
-        const std::string& latest, const std::string& fallback);
-    tl::expected<bool, ErrorCode> StagePartitionSnapshot(
-        const std::string& peer, const std::string& cluster, uint32_t partition,
-        const std::string& source, const std::string& token,
-        const std::string& candidate);
-
     // ----- Allocation forwarding (CVM plan B phase 2) -----
 
     // Asks the target submaster (segment owner) to allocate memory replicas

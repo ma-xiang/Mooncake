@@ -101,6 +101,19 @@ namespace mooncake {
 namespace {
 constexpr std::chrono::seconds kIpcRequestRecvTimeout{5};
 
+void LogMetadataQueryFailure(ErrorCode error) {
+    // MasterClient reports transport failures at their source.
+    if (error == ErrorCode::OBJECT_NOT_FOUND ||
+        error == ErrorCode::REPLICA_IS_NOT_READY ||
+        error == ErrorCode::RPC_FAIL || error == ErrorCode::RPC_TIMEOUT) {
+        return;
+    }
+    static logging::LogThrottle throttle;
+    if (throttle.TryAcquire(std::chrono::minutes(1))) {
+        LOG(ERROR) << "Object metadata query failed: " << toString(error);
+    }
+}
+
 size_t DivideRoundUp(size_t value, size_t divisor) {
     return value / divisor + (value % divisor != 0);
 }
@@ -4453,12 +4466,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     auto query_result = client_->Query(key);
     if (breakdown_log) t_query = std::chrono::steady_clock::now();
     if (!query_result) {
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            return nullptr;
-        }
-        LOG(ERROR) << "Query failed for key: " << key
-                   << " with error: " << toString(query_result.error());
+        LogMetadataQueryFailure(query_result.error());
         return nullptr;
     }
 
@@ -4943,11 +4951,7 @@ RealClient::batch_get_buffer_internal(
         const auto &key = keys[i];
 
         if (!query_results[i]) {
-            if (query_results[i].error() != ErrorCode::OBJECT_NOT_FOUND &&
-                query_results[i].error() != ErrorCode::REPLICA_IS_NOT_READY) {
-                LOG(ERROR) << "Query failed for key '" << key
-                           << "': " << toString(query_results[i].error());
-            }
+            LogMetadataQueryFailure(query_results[i].error());
             continue;
         }
 
@@ -5911,25 +5915,6 @@ tl::expected<int64_t, ErrorCode> RealClient::get_into_range_internal(
                                  : std::chrono::system_clock::time_point{};
     auto metadata_result = resolve_ranged_read_metadata(key);
     if (!metadata_result) {
-        if ((metadata_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-             metadata_result.error() == ErrorCode::REPLICA_IS_NOT_READY) &&
-            src_offset == 0) {
-            MC_VLOG(1) << "Object not found for key: " << key;
-        }
-        if (breakdown_log) {
-            auto now = std::chrono::steady_clock::now();
-            auto total_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(now - t0)
-                    .count();
-            MC_LOG(INFO) << "get_into_breakdown key[" << key << "] start_time["
-                         << FormatWallClock(t0_wall)
-                         << "] query_us[0] select_us[0] local_endpoints_us[0]"
-                            " select_replica_us[0] read_us[0]"
-                            " offload_rpc_us[0] transfer_data_us[0]"
-                            " release_buffer_us[0] read_overhead_us[0] total_us["
-                         << total_us << "] type[unknown] mode[unknown] status["
-                         << toString(metadata_result.error()) << "]";
-        }
         return tl::unexpected(metadata_result.error());
     }
 
@@ -6483,12 +6468,7 @@ RealClient::build_ranged_read_metadata_from_query_result(
     std::chrono::steady_clock::time_point t_query,
     std::chrono::steady_clock::time_point t0) {
     if (!query_result) {
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            return tl::unexpected(query_result.error());
-        }
-        LOG(ERROR) << "Query failed for key: " << key
-                   << " with error: " << toString(query_result.error());
+        LogMetadataQueryFailure(query_result.error());
         return tl::unexpected(query_result.error());
     }
 
@@ -7751,11 +7731,7 @@ RealClient::batch_get_into_internal(
         if (!query_results[i]) {
             const auto error = query_results[i].error();
             results[i] = tl::unexpected(error);
-            if (error != ErrorCode::OBJECT_NOT_FOUND &&
-                error != ErrorCode::REPLICA_IS_NOT_READY) {
-                LOG(ERROR) << "Query failed for key '" << key
-                           << "': " << toString(error);
-            }
+            LogMetadataQueryFailure(error);
             continue;
         }
 
@@ -7879,29 +7855,6 @@ RealClient::batch_get_into_internal(
     // Early return if no valid operations
     if (valid_operations.empty() && valid_local_disk_operations.empty() &&
         disk_operations.empty()) {
-        if (breakdown_log) {
-            auto query_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    breakdown_ctx->t_query - breakdown_ctx->t0)
-                    .count();
-            auto prep_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    breakdown_ctx->t_prep - breakdown_ctx->t_query)
-                    .count();
-            auto total_us =
-                std::chrono::duration_cast<std::chrono::microseconds>(
-                    breakdown_ctx->t_prep - breakdown_ctx->t0)
-                    .count();
-            MC_LOG(INFO) << "batch_get_into_breakdown num_keys[" << num_keys
-                         << "] start_time["
-                         << FormatWallClock(breakdown_ctx->t0_wall)
-                         << "] query_us[" << query_us << "] prep_us["
-                         << prep_us << "] read_us[0] total_us[" << total_us
-                         << "] direct_ops[0] mem_ops[0] nof_ops[0]"
-                            " disk_ops[0] ssd_offload_ops[0]"
-                         << " success[0] replicas[" << replica_types_log
-                         << "]";
-        }
         return results;
     }
 
@@ -9646,10 +9599,7 @@ RealClient::batch_get_into_multi_buffers_internal(
         if (!query_results[i]) {
             const auto error = query_results[i].error();
             results.emplace_back(tl::unexpected(error));
-            if (error != ErrorCode::OBJECT_NOT_FOUND) {
-                LOG(ERROR) << "Query failed for key '" << key
-                           << "': " << toString(error);
-            }
+            LogMetadataQueryFailure(error);
             continue;
         }
         // Validate replica list
@@ -10222,15 +10172,8 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
     const std::string &key) {
     auto query_result = client_->Query(key);
     if (!query_result) {
-        std::vector<Replica::Descriptor> replica_list = {};
-        if (query_result.error() == ErrorCode::OBJECT_NOT_FOUND ||
-            query_result.error() == ErrorCode::REPLICA_IS_NOT_READY) {
-            LOG(ERROR) << "Object not found for key: " << key;
-        } else {
-            LOG(ERROR) << "Query failed for key: " << key
-                       << " with error: " << toString(query_result.error());
-        }
-        return replica_list;
+        LogMetadataQueryFailure(query_result.error());
+        return {};
     }
     const std::vector<Replica::Descriptor> &replica_list =
         query_result.value().replicas;
@@ -10255,8 +10198,7 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
         if (query_results[i]) {
             replica_map[keys[i]] = query_results[i].value().replicas;
         } else {
-            LOG(ERROR) << "batch_get_replica failed for key: " << keys[i]
-                       << " with error: " << toString(query_results[i].error());
+            LogMetadataQueryFailure(query_results[i].error());
         }
     }
     return replica_map;

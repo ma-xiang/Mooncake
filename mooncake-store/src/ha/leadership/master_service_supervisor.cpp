@@ -64,11 +64,12 @@ constexpr auto kAcquireRetryInterval = std::chrono::seconds(1);
 constexpr char kLeaderLabelKey[] = "mooncake.io/store-role";
 constexpr char kLeaderLabelValue[] = "leader";
 
+// Keep serving legacy partition artifacts during recovery.
 class PartitionSnapshotRpcServer {
    public:
     PartitionSnapshotRpcServer(const MasterServiceSupervisorConfig& config,
                                uint16_t port)
-        : service_(config.cluster_id, config.local_hostname, &store_),
+        : service_(config.cluster_id, &store_),
           server_(1, port, config.rpc_address, config.rpc_conn_timeout,
                   config.rpc_enable_tcp_no_delay) {}
 
@@ -78,11 +79,7 @@ class PartitionSnapshotRpcServer {
             server_.init_ibv();
         }
 #endif
-        // Retention pulls from a peer and must not block incoming reads, even
-        // when both peers are retaining snapshots at the same time.
         server_.register_handler<&PartitionSnapshotRpcService::Read>(&service_);
-        workers_.Register<&PartitionSnapshotRpcService::Retain>(server_, service_);
-        workers_.Register<&PartitionSnapshotRpcService::Stage>(server_, service_);
         auto result = server_.async_start();
         if (result.hasResult()) {
             LOG(ERROR) << "Cannot start partition snapshot RPC: "
@@ -95,9 +92,19 @@ class PartitionSnapshotRpcServer {
    private:
     LocalFileSnapshotObjectStore store_;
     PartitionSnapshotRpcService service_;
-    RpcWorkerPool workers_{1};
     coro_rpc::coro_rpc_server server_;
 };
+
+// Only shared artifacts can replace OpLog history for all partition owners.
+bool CanPrunePartitionOpLog(const MasterServiceSupervisorConfig& config) {
+    if (!config.enable_oplog_snapshot) return false;
+    if (ParseSnapshotObjectStoreType(config.snapshot_object_store_type) ==
+        SnapshotObjectStoreType::S3) {
+        return true;
+    }
+    const auto* shared = std::getenv("MOONCAKE_SUBMASTER_SNAPSHOT_LOCAL_SHARED");
+    return shared && std::string_view(shared) == "1";
+}
 
 std::unique_ptr<PartitionSnapshotRpcServer> StartPartitionSnapshotRpc(
     const MasterServiceSupervisorConfig& config, uint32_t& bound_port) {
@@ -692,7 +699,10 @@ class PartitionStandbyRuntime {
     PartitionStandbyRuntime(const HABackendSpec& spec,
                             const MasterServiceSupervisorConfig& config,
                             cvm::CvmController* controller)
-        : spec_(spec), config_(config), controller_(controller) {}
+        : spec_(spec),
+          config_(config),
+          controller_(controller),
+          prune_snapshot_logs_(controller && CanPrunePartitionOpLog(config)) {}
 
     ~PartitionStandbyRuntime() {
         stop_.store(true);
@@ -869,7 +879,7 @@ class PartitionStandbyRuntime {
             const auto error = state.replica->PublishSnapshot(
                 assignment, config_.local_hostname, job, raw,
                 executor_revision, config_.snapshot_chunk_object_count,
-                [this] { return ReplayCancelled(); });
+                prune_snapshot_logs_, [this] { return ReplayCancelled(); });
             if (error == ErrorCode::OK) {
                 state.snapshot_done = true;
                 state.snapshot_degraded = false;
@@ -1294,6 +1304,7 @@ class PartitionStandbyRuntime {
     const HABackendSpec& spec_;
     const MasterServiceSupervisorConfig& config_;
     cvm::CvmController* controller_;
+    const bool prune_snapshot_logs_;
     std::chrono::steady_clock::time_point next_replay_activity_;
     std::atomic<bool> stop_{false};
     std::mutex mutex_;
@@ -1433,7 +1444,6 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                       cc_config.availability_zone = zone;
                                   }
                                   cc_config.enable_snapshots =
-                                      config.enable_oplog &&
                                       config.enable_oplog_snapshot;
                                   cc_config.enable_partition_oplog =
                                       config.enable_oplog;

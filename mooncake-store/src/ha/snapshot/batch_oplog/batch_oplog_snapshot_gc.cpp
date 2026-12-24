@@ -48,14 +48,9 @@ ErrorCode BatchOpLogSnapshotGc::Run(
     const SnapshotMaintenanceLease& lease, std::string_view published,
     const std::optional<std::string>& expected_fallback,
     const std::function<bool()>& cancelled) {
-    return RunWhileLeaseHeld(published, expected_fallback, [&] {
+    const auto lease_held = [&] {
         return lease.IsHeld() && !(cancelled && cancelled());
-    });
-}
-
-ErrorCode BatchOpLogSnapshotGc::RunWhileLeaseHeld(
-    std::string_view published, const std::optional<std::string>& expected_fallback,
-    const std::function<bool()>& lease_held) {
+    };
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Gc);
     if (!lease_held())

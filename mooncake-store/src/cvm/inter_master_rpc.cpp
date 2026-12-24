@@ -211,23 +211,6 @@ tl::expected<SnapshotObjectSlice, ErrorCode> InterMasterRpcClient::ReadPartition
                              SnapshotObjectSlice>(peer, cluster, partition, key, offset, length);
 }
 
-tl::expected<bool, ErrorCode> InterMasterRpcClient::RetainPartitionSnapshots(
-    const std::string& peer, const std::string& cluster, uint32_t partition,
-    const std::string& source, const std::string& token, const std::string& latest,
-    const std::string& fallback) {
-    return InvokeSnapshotRpc<&PartitionSnapshotRpcService::Retain,
-                             &WrappedMasterService::InterMasterRetainPartitionSnapshots,
-                             bool>(peer, cluster, partition, source, token, latest, fallback);
-}
-
-tl::expected<bool, ErrorCode> InterMasterRpcClient::StagePartitionSnapshot(
-    const std::string& peer, const std::string& cluster, uint32_t partition,
-    const std::string& source, const std::string& token, const std::string& candidate) {
-    return InvokeSnapshotRpc<&PartitionSnapshotRpcService::Stage,
-                             &WrappedMasterService::InterMasterStagePartitionSnapshot,
-                             bool>(peer, cluster, partition, source, token, candidate);
-}
-
 template <auto Method, auto LegacyMethod, typename ReturnType, typename... Args>
 tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::InvokeSnapshotRpc(
     const std::string& peer, Args&&... args) {
