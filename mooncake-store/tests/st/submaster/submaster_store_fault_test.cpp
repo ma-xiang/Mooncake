@@ -66,6 +66,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -100,7 +101,6 @@ constexpr int kBaselineTimeoutMs = 30000;
 // S9: a frozen master never answers, so a ping to it waits for the RPC
 // request timeout (ylt default 30 s) instead of failing in one tick.
 constexpr int kFrozenRecoveryTimeoutMs = 15000;
-constexpr int kHeartbeatTimeoutMs = 120000;
 constexpr int kHeartbeatRecoveryTimeoutMs = 180000;
 
 int64_t ElapsedMs(Clock::time_point since) {
@@ -108,6 +108,29 @@ int64_t ElapsedMs(Clock::time_point since) {
                                                                  since)
         .count();
 }
+
+// S6 and S9 create one SDK client. Observe its rediscovery directly, then
+// wait for that same client's heartbeat to report a working connection.
+class RediscoveryObserver : public google::LogSink {
+   public:
+    RediscoveryObserver() { google::AddLogSink(this); }
+    ~RediscoveryObserver() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity severity, const char*, const char*, int,
+              const struct ::tm*, const char* message, size_t length) override {
+        if (severity == google::GLOG_ERROR &&
+            std::string_view(message, length)
+                .find("times (CVM submaster mode); re-discovering submasters "
+                      "from etcd") != std::string_view::npos) {
+            rediscovering_.store(true);
+        }
+    }
+
+    bool SawRediscovery() const { return rediscovering_.load(); }
+
+   private:
+    std::atomic<bool> rediscovering_{false};
+};
 
 // Value of a Prometheus gauge without labels, -1 when the body has no such
 // sample.
@@ -321,6 +344,31 @@ class SubmasterStoreFaultTest : public SubmasterTestBase {
         }
         return std::string(static_cast<const char*>(handle->ptr()),
                            handle->size());
+    }
+
+    int ClientBootstrapMaster() {
+        const auto route = LoadRoute();
+        if (!route || route->entries.empty()) return -1;
+        // The bootstrap control client tries ready owners in partition order.
+        const auto first = std::min_element(
+            route->entries.begin(), route->entries.end(),
+            [](const auto& lhs, const auto& rhs) {
+                return lhs.partition_id < rhs.partition_id;
+            });
+        return MasterIndexOf(first->owner_id);
+    }
+
+    bool WaitForRediscovery(const RediscoveryObserver& observer,
+                            const std::shared_ptr<RealClient>& client,
+                            int timeout_ms) {
+        const auto heartbeat_client = generate_uuid();
+        return cluster().WaitForExpectedResult(
+            [&] {
+                if (!observer.SawRediscovery()) return false;
+                const auto response = client->ping(heartbeat_client);
+                return response && response->client_status == ClientStatus::OK;
+            },
+            timeout_ms, 200);
     }
 
     // A key whose partition is owned by the given master right now.
@@ -773,55 +821,30 @@ TEST_F(SubmasterStoreFaultTest, S5_IsolationDecisionIsFrozenWhileEtcdIsDown) {
 // ---------------------------------------------------------------------------
 // S6: the client re-discovers the submasters when the one it talks to dies.
 //
-// The heartbeat pings the master the client currently talks to, which is the
-// owner of the last routed key (a routed RPC switches the connection). The
-// case therefore routes one read through the future victim first. The segment
-// is mounted on every submaster, so a survivor already holds it: what the case
-// observes is the heartbeat, the re-discovery behind it, the data of a
-// surviving master and the mount entry that expires with the dead lease.
-//
-// The data of the dead owner is not asserted here: it is the takeover path of
-// ClientSurvivesPrimaryKill, which waits for the standby to catch up before it
-// kills.
+// Kill the client's bootstrap control endpoint. A surviving owner keeps its
+// data and segment mount while the SDK rediscovers a control endpoint.
 
 TEST_F(SubmasterStoreFaultTest, S6_ClientRediscoversAfterItsMasterDies) {
+    const int victim = ClientBootstrapMaster();
+    ASSERT_GE(victim, 0);
     const auto store = StartStore();
     ASSERT_TRUE(store.has_value()) << clientError();
-    constexpr int kVictim = 0;
-    const std::string victim_id = cluster().master(kVictim).id;
-    const int survivor = 1 % static_cast<int>(cluster().MasterCount());
+    const std::string victim_id = cluster().master(victim).id;
+    const int survivor =
+        (victim + 1) % static_cast<int>(cluster().MasterCount());
 
-    // A key of a surviving master, written before the fault.
     const std::string key = KeyOwnedBy(survivor);
     ASSERT_FALSE(key.empty());
     ASSERT_EQ(PutOn(store->client, key, "before"), ErrorCode::OK);
-    // A routed read of a key of the victim switches the client over to it.
-    const std::string victim_key = KeyOwnedBy(kVictim);
-    ASSERT_FALSE(victim_key.empty());
-    (void)GetFrom(store->client, victim_key);
+    ASSERT_EQ(GetFrom(store->client, key), std::optional<std::string>("before"));
 
-    // RealClient::ping reports the last heartbeat result; it is not an RPC.
-    const auto heartbeat_ok = [&] {
-        const auto response = store->client->ping(generate_uuid());
-        return response.has_value() &&
-               response->client_status == ClientStatus::OK;
-    };
-    ASSERT_TRUE(heartbeat_ok()) << "the heartbeat is not healthy";
-
+    RediscoveryObserver observer;
     const auto killed_at = Clock::now();
-    cluster().KillMaster(kVictim);
-    EXPECT_TRUE(cluster().WaitForExpectedResult([&] { return !heartbeat_ok(); },
-                                                10000, 100))
-        << "the client was not talking to the killed master";
-    // Three failed pings later the client re-discovers the submasters from
-    // etcd and connects to another one.
-    const bool rediscovered = cluster().WaitForExpectedResult(
-        [&] { return heartbeat_ok(); }, 60000, 200);
-    const int64_t elapsed = ElapsedMs(killed_at);
-    EXPECT_TRUE(rediscovered)
-        << "the client did not re-discover a master after " << elapsed << " ms";
-    std::cout << "S6: the client was back on a surviving master after "
-              << elapsed << " ms" << std::endl;
+    cluster().KillMaster(victim);
+    ASSERT_TRUE(WaitForRediscovery(observer, store->client, 60000))
+        << "the SDK did not rediscover a healthy control endpoint";
+    std::cout << "S6: the client rediscovered a healthy master after "
+              << ElapsedMs(killed_at) << " ms" << std::endl;
 
     // Reads and writes of a surviving master work again.
     EXPECT_EQ(GetFrom(store->client, key),
@@ -1034,105 +1057,56 @@ TEST_F(SubmasterStoreFaultTest, S8_IsolationPropagatesToEveryMasterLocally) {
 }
 
 // ---------------------------------------------------------------------------
-// S9: a frozen master (SIGSTOP: the process is alive but answers nothing) is
-// the half-dead failure a kill does not cover. The client's heartbeat pings
-// the master it talks to; a frozen process does not reset the connection, so
-// each ping waits for the RPC request timeout (ylt default 30 s) instead of
-// failing in one tick. What the case asserts is therefore the data plane: the
-// pushed route moves the keys to the survivors, so reads and writes come back
-// while the master is still frozen. The heartbeat is bounded generously and
-// its recovery time printed.
+// S9 exercises a TCP connection that stays open while its master is frozen.
+// Verify reads and writes on a surviving owner before the frozen process is
+// resumed, as well as the SDK's independent control-endpoint rediscovery.
 
 class SubmasterStoreFaultFrozenMasterTest : public SubmasterStoreFaultTest {
    protected:
-    // A 30 s ping timeout per attempt plus a rejoin.
     int GetTestCaseTimeoutSecs() const override { return 900; }
 };
 
 TEST_F(SubmasterStoreFaultFrozenMasterTest,
        S9_ClientReconnectsWhileItsMasterIsFrozen) {
+    const int victim = ClientBootstrapMaster();
+    ASSERT_GE(victim, 0);
     const auto store = StartStore();
     ASSERT_TRUE(store.has_value()) << clientError();
-    constexpr int kVictim = 0;
-    const std::string victim_id = cluster().master(kVictim).id;
-    const int survivor = 1 % static_cast<int>(cluster().MasterCount());
+    const std::string victim_id = cluster().master(victim).id;
+    const int survivor =
+        (victim + 1) % static_cast<int>(cluster().MasterCount());
 
-    // A key of a surviving master, written before the fault.
     const std::string key = KeyOwnedBy(survivor);
     ASSERT_FALSE(key.empty());
     ASSERT_EQ(PutOn(store->client, key, "before"), ErrorCode::OK);
-    // A routed read of a key of the victim switches the client over to it, so
-    // the heartbeat talks to the master that is about to freeze.
-    const std::string victim_key = KeyOwnedBy(kVictim);
-    ASSERT_FALSE(victim_key.empty());
-    (void)GetFrom(store->client, victim_key);
+    ASSERT_EQ(GetFrom(store->client, key), std::optional<std::string>("before"));
+    const std::string during = KeyOwnedBy(survivor);
+    ASSERT_FALSE(during.empty());
 
-    // RealClient::ping reports the last heartbeat result; it is not an RPC.
-    const auto heartbeat_ok = [&] {
-        const auto response = store->client->ping(generate_uuid());
-        return response.has_value() &&
-               response->client_status == ClientStatus::OK;
-    };
-    ASSERT_TRUE(heartbeat_ok()) << "the heartbeat is not healthy";
-
+    RediscoveryObserver observer;
     const auto frozen_at = Clock::now();
-    cluster().StopMaster(kVictim);
+    cluster().StopMaster(victim);
 
-    // The heartbeat while the master is frozen: the ping that was stuck on
-    // the frozen process fails, and a later one is answered again. The
-    // unhealthy window is short (one failed ping, then a routed RPC has
-    // already moved the connection to a survivor), so a sampler thread
-    // watches for it instead of a polling loop that could step over it.
-    struct HeartbeatObservations {
-        std::atomic<bool> saw_unhealthy{false};
-        std::atomic<bool> healthy_again{false};
-        std::atomic<int64_t> unhealthy_ms{-1};
-        std::atomic<int64_t> healthy_ms{-1};
-    } heartbeat;
-    // Joins on every exit path: an ASSERT in the case body must not leave a
-    // joinable thread behind.
-    struct Sampler {
-        std::atomic<bool> stop{false};
-        std::thread thread;
-        ~Sampler() {
-            stop.store(true);
-            if (thread.joinable()) thread.join();
-        }
-    } sampler;
-    sampler.thread = std::thread([&] {
-        while (!sampler.stop.load()) {
-            const bool ok = heartbeat_ok();
-            const int64_t ms = ElapsedMs(frozen_at);
-            if (!ok && !heartbeat.saw_unhealthy.load()) {
-                heartbeat.unhealthy_ms.store(ms);
-                heartbeat.saw_unhealthy.store(true);
+    bool write_succeeded = false;
+    const bool read_write_ok = cluster().WaitForExpectedResult(
+        [&] {
+            if (!write_succeeded) {
+                write_succeeded =
+                    PutOn(store->client, during, "during") == ErrorCode::OK;
             }
-            if (ok && heartbeat.saw_unhealthy.load() &&
-                !heartbeat.healthy_again.load()) {
-                heartbeat.healthy_ms.store(ms);
-                heartbeat.healthy_again.store(true);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-    });
-    // Give the heartbeat time to start its next ping against the frozen
-    // master before a routed write moves the client to a survivor.
-    std::this_thread::sleep_for(std::chrono::milliseconds(1500));
-
-    // ① The data plane recovers while the master is frozen: a routed write
-    // and read of a survivor's key do not depend on the frozen process.
-    const std::string during = WaitWriteAccepted(
-        store->client, survivor, "during", kFrozenRecoveryTimeoutMs);
-    const int64_t recovered_ms = ElapsedMs(frozen_at);
-    ASSERT_FALSE(during.empty())
-        << "the client could not write while its master was frozen";
+            return write_succeeded &&
+                   GetFrom(store->client, during) == "during" &&
+                   GetFrom(store->client, key) == "before";
+        },
+        kFrozenRecoveryTimeoutMs, 200);
+    const auto recovered_ms = ElapsedMs(frozen_at);
+    EXPECT_TRUE(read_write_ok) << "the client could not read and write while "
+                                 "its control endpoint was frozen";
     EXPECT_LE(recovered_ms, kFrozenRecoveryTimeoutMs);
-    EXPECT_EQ(GetFrom(store->client, during),
-              std::optional<std::string>("during"));
-    EXPECT_EQ(GetFrom(store->client, key),
-              std::optional<std::string>("before"));
-    std::cout << "S9: reads and writes were back " << recovered_ms
-              << " ms after the master froze" << std::endl;
+    if (read_write_ok) {
+        std::cout << "S9: reads and writes succeeded " << recovered_ms
+                  << " ms after the master froze" << std::endl;
+    }
 
     // ② The frozen master loses its registration lease, so the survivors take
     // its partitions over and the route table follows: no owner is left on
@@ -1157,27 +1131,23 @@ TEST_F(SubmasterStoreFaultFrozenMasterTest,
     std::cout << "S9: the frozen master owned nothing " << ElapsedMs(frozen_at)
               << " ms after it froze" << std::endl;
 
-    // The client noticed the frozen master and got back to a healthy one (it
-    // re-discovered the submasters, or a routed RPC already moved its
-    // connection to a survivor).
-    const bool healthy_again = cluster().WaitForExpectedResult(
-        [&] { return heartbeat.healthy_again.load(); },
-        kHeartbeatRecoveryTimeoutMs, 200);
-    sampler.stop.store(true);
-    sampler.thread.join();
-    EXPECT_TRUE(heartbeat.saw_unhealthy.load())
-        << "the heartbeat kept reporting the frozen master as healthy";
-    EXPECT_LE(heartbeat.unhealthy_ms.load(), kHeartbeatTimeoutMs);
-    EXPECT_TRUE(healthy_again)
-        << "the client did not get back to a healthy master";
-    std::cout << "S9: the heartbeat reported the frozen master as unhealthy "
-              << heartbeat.unhealthy_ms.load() << " ms and healthy again "
-              << heartbeat.healthy_ms.load() << " ms after it froze"
-              << std::endl;
+    // Read both values after the route moved, while the old master is still
+    // frozen and the control client may still be waiting for its ping timeout.
+    EXPECT_EQ(GetFrom(store->client, during), "during");
+    EXPECT_EQ(GetFrom(store->client, key), "before");
+
+    const bool rediscovered = WaitForRediscovery(
+        observer, store->client, kHeartbeatRecoveryTimeoutMs);
+    EXPECT_TRUE(rediscovered)
+        << "the SDK did not rediscover a healthy control endpoint";
+    if (rediscovered) {
+        std::cout << "S9: the client rediscovered a healthy master after "
+                  << ElapsedMs(frozen_at) << " ms" << std::endl;
+    }
 
     // ③ The frozen master resumes: it registers again with a new term, the
     // cluster is stable, and the client keeps working.
-    cluster().ContMaster(kVictim);
+    cluster().ContMaster(victim);
     ASSERT_TRUE(cluster().WaitAllMastersReady(120)) << cluster().LastFailure();
     EXPECT_EQ(LoadMasters().size(), cluster().MasterCount());
     ASSERT_TRUE(cluster().WaitPartitionsStable(120)) << cluster().LastFailure();

@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "cvm/cvm_keys.h"
@@ -729,13 +730,51 @@ TEST_F(SubmasterEtcdQuorumFaultTest,
     ASSERT_TRUE(watched.has_value());
     ASSERT_GT(watched->mod_revision, 0);
 
+    const int owner_index = MasterIndexOf(watched->primary_id);
+    ASSERT_GE(owner_index, 0);
+    MasterClient owner_client(generate_uuid());
+    ST_ASSERT_OK(owner_client.Connect(MasterId(owner_index)));
+    const auto owner_exists = [&] {
+        const auto result = owner_client.ExistKey(key);
+        if (!result) {
+            return result.error();
+        }
+        return *result ? ErrorCode::OK : ErrorCode::OBJECT_NOT_FOUND;
+    };
+    ASSERT_EQ(owner_exists(), ErrorCode::OK);
+
     ASSERT_TRUE(cluster().StopEtcdMember(1)) << cluster().LastFailure();
     ASSERT_TRUE(cluster().StopEtcdMember(2)) << cluster().LastFailure();
-    EXPECT_FALSE(ProbeEtcd());
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] { return !ProbeEtcd(); }, 15000, 200))
+        << "linearizable reads still succeed with two etcd members stopped";
     EXPECT_TRUE(WaitForControlFreeze(members));
     EXPECT_TRUE(WaitForFrozenAssignment(*watched))
         << "partition " << watched->partition_id;
-    EXPECT_EQ(Exists(key), ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+
+    constexpr auto kUnavailable = ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    auto last_owner_read = ErrorCode::OK;
+    ASSERT_TRUE(cluster().WaitForExpectedResult(
+        [&] {
+            last_owner_read = owner_exists();
+            return last_owner_read == kUnavailable;
+        },
+        15000, 100))
+        << "owner " << watched->primary_id << " did not fence partition "
+        << watched->partition_id << ", last read " << toString(last_owner_read);
+
+    ASSERT_EQ(Exists(key), kUnavailable);
+    // Keep both members stopped across multiple health-loop iterations.
+    // Any reopening of the read gate during this period fails the case.
+    constexpr auto kReadProbeInterval = std::chrono::milliseconds(100);
+    constexpr auto kFenceObservationWindow = std::chrono::seconds(5);
+    for (int sample = 0; sample < kFenceObservationWindow / kReadProbeInterval;
+         ++sample) {
+        std::this_thread::sleep_for(kReadProbeInterval);
+        SCOPED_TRACE("read sample " + std::to_string(sample + 1));
+        ASSERT_EQ(owner_exists(), kUnavailable) << watched->primary_id;
+        ASSERT_EQ(Exists(key), kUnavailable);
+    }
 
     cluster().ContEtcd();
     ASSERT_TRUE(cluster().WaitForExpectedResult([&] { return ProbeEtcd(); },
@@ -750,6 +789,7 @@ TEST_F(SubmasterEtcdQuorumFaultTest,
     const auto restored_route = LoadRoute();
     ASSERT_TRUE(restored_route.has_value());
     EXPECT_EQ(restored_route->version, route->version);
+    EXPECT_TRUE(WaitGetEquals(key, "before"));
     const auto after = NewKeyOnPartition(PartitionOf(key));
     ASSERT_FALSE(after.empty());
     ASSERT_TRUE(cluster().WaitForExpectedResult(

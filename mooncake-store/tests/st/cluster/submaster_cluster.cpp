@@ -421,7 +421,9 @@ bool SubmasterCluster::StopEtcdMember(uint32_t index) {
         return Fail("cannot pause etcd member " + std::to_string(index));
     }
     etcd_[index]->Stop();
-    return true;
+    return etcd_[index]->WaitStopped(5000) ||
+           Fail("etcd member " + std::to_string(index) +
+                " did not stop after SIGSTOP");
 }
 
 bool SubmasterCluster::KillEtcdMember(uint32_t index) {

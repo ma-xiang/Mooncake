@@ -226,6 +226,30 @@ void Subprocess::Cont() {
     }
 }
 
+bool Subprocess::WaitStopped(int timeoutMs) {
+    if (pid_ <= 0 || exitStatus_) {
+        return false;
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (true) {
+        int status = 0;
+        const pid_t rc = waitpid(pid_, &status, WNOHANG | WUNTRACED);
+        if (rc == pid_) {
+            if (WIFSTOPPED(status)) {
+                return WSTOPSIG(status) == SIGSTOP;
+            }
+            exitStatus_ = DecodeWaitStatus(status);
+            return false;
+        }
+        if ((rc < 0 && errno != EINTR) ||
+            std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+}
+
 std::optional<int> Subprocess::WaitExit(int timeoutMs) {
     const auto deadline =
         std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);

@@ -124,36 +124,30 @@ ErrorCode SubmasterTestBase::Put(const std::string &key,
 
 std::optional<SubmasterTestBase::WriteStore> SubmasterTestBase::AddWriteStore(
     const std::string& tenant_id, const std::string& master_address) {
-    std::vector<cvm::SegmentDescriptor> original;
-    ViewVersionId revision = 0;
-    if (cvm::EtcdViewStore::LoadAllSegmentDescriptors(
-            cluster().ns(), original, revision) != ErrorCode::OK) {
-        clientError_ = "cannot read Store segments before mounting";
-        return std::nullopt;
-    }
     auto store = CreateClientWithStore(tenant_id, master_address);
     if (!store) {
         return std::nullopt;
     }
-    std::vector<cvm::SegmentDescriptor> mounted;
-    if (cvm::EtcdViewStore::LoadAllSegmentDescriptors(
-            cluster().ns(), mounted, revision) != ErrorCode::OK ||
-        mounted.size() != original.size() + 1) {
-        clientError_ = "mount did not publish exactly one new Store segment";
+    const std::string segment_name = store->get_hostname();
+    // Other Stores can lose their descriptors and republish them during
+    // recovery. Check publication for this client's uniquely named segment.
+    if (!cluster().WaitForExpectedResult(
+            [&] {
+                std::vector<cvm::SegmentDescriptor> mounted;
+                ViewVersionId revision = 0;
+                return cvm::EtcdViewStore::LoadAllSegmentDescriptors(
+                           cluster().ns(), mounted, revision) == ErrorCode::OK &&
+                       std::any_of(mounted.begin(), mounted.end(),
+                                   [&](const auto& descriptor) {
+                                       return descriptor.segment_name ==
+                                              segment_name;
+                                   });
+            },
+            kDefaultWaitMs, 200)) {
+        clientError_ = "Store descriptor was not published for " + segment_name;
         return std::nullopt;
     }
-    const auto added = std::find_if(
-        mounted.begin(), mounted.end(), [&](const auto& segment) {
-            return std::none_of(
-                original.begin(), original.end(), [&](const auto& old) {
-                    return segment.segment_id == old.segment_id;
-                });
-        });
-    if (added == mounted.end()) {
-        clientError_ = "cannot identify the new Store segment";
-        return std::nullopt;
-    }
-    return WriteStore{std::move(store), added->segment_name};
+    return WriteStore{std::move(store), segment_name};
 }
 
 ErrorCode SubmasterTestBase::PutOnSegment(const std::string& key,

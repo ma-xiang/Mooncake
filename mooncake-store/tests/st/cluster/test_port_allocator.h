@@ -16,19 +16,16 @@
 
 #pragma once
 
-#include <map>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace mooncake {
 namespace st {
 
-// Hands out one free TCP port per cluster role so co-located etcd / master
-// processes never collide (mirror of yuanrong
-// tests/st/cluster/test_port_allocator.h).
-//
-// Ports are probed with bind(127.0.0.1:0) and remembered until ReleaseAll(),
-// so a port is never handed out twice inside the same test case.
+// Reserves ports outside the kernel's ephemeral range. An abstract Unix
+// socket per port coordinates concurrent ST binaries in the same network
+// namespace until the cluster shuts down.
 class TestPortAllocator {
    public:
     static TestPortAllocator &Instance();
@@ -41,7 +38,8 @@ class TestPortAllocator {
     TestPortAllocator() = default;
 
     std::mutex mutex_;
-    std::map<int, std::string> leased_;
+    std::vector<int> reservations_;
+    int next_port_offset_ = -1;
 };
 
 }  // namespace st

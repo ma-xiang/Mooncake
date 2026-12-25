@@ -608,7 +608,8 @@ Client::~Client() {
 
     // Clear any remaining segments
     {
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        std::scoped_lock lock(mounted_segments_mutex_,
+                              mounted_segments_view_mutex_);
         mounted_segments_.clear();
         gracefully_unmounting_segments_.clear();
     }
@@ -6370,7 +6371,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
             }
 
             const auto endpoint = it->second.te_endpoint;
-            mounted_segments_.erase(it);
+            {
+                std::lock_guard view_lock(mounted_segments_view_mutex_);
+                mounted_segments_.erase(it);
+            }
             ReleaseStoreRegistrationIfUnused(endpoint);
             return {};
         }
@@ -6543,6 +6547,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 }
 
                 segment_id = segment.id;
+                std::lock_guard view_lock(mounted_segments_view_mutex_);
                 mounted_segments_[segment_id] = segment;
             }
 
@@ -6605,7 +6610,10 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGetWhenPreferSameNode(
                 graceful_unmount_cleanup_callbacks_[segment->first] =
                     std::move(cleanup_callback);
             }
-            mounted_segments_.erase(segment);
+            {
+                std::lock_guard view_lock(mounted_segments_view_mutex_);
+                mounted_segments_.erase(segment);
+            }
             StartGracefulUnmountTimer(segment_id, grace_period_ms);
             return {};
         }
@@ -9275,18 +9283,13 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                     if (replica_list.empty()) {
                         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
                     }
-                    if (mounted_segments_.empty() || replica_list.size() == 1) {
+                    if (replica_list.size() == 1) {
                         return replica_list[0];
                     }
 
-                    std::unordered_set<std::string> local_endpoints;
-                    {
-                        std::lock_guard<std::mutex> lock(
-                            mounted_segments_mutex_);
-                        for (const auto& [segment_id, segment] :
-                             mounted_segments_) {
-                            local_endpoints.insert(segment.te_endpoint);
-                        }
+                    const auto local_endpoints = GetLocalEndpoints();
+                    if (local_endpoints.empty()) {
+                        return replica_list[0];
                     }
 
                     // Prefer local MEMORY replicas first
@@ -9488,7 +9491,7 @@ std::vector<tl::expected<int64_t, ErrorCode>> Client::BatchTransferWriteRanges(
                     // client's mounted segments by segment name or TE endpoint
                     // (e.g. when the writer published the segment under a name
                     // different from local_hostname_).
-                    std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+                    std::lock_guard lock(mounted_segments_view_mutex_);
                     for (const auto& [segment_id, segment] :
                          mounted_segments_) {
                         if (replica_transfer_endpoint == segment.name ||

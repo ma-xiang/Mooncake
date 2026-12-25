@@ -518,6 +518,12 @@ TEST_P(SubmasterMigrationFaultTest, RecoversPersistedMigrationFromPrewarm) {
     if (victim >= 0) {
         cluster().KillMaster(victim);
     } else {
+        MasterClient old_owner(generate_uuid());
+        ASSERT_EQ(old_owner.Connect(donor.address), ErrorCode::OK);
+        const auto before_pause = old_owner.ExistKey(key);
+        ASSERT_TRUE(before_pause.has_value());
+        ASSERT_TRUE(*before_pause);
+
         cluster().StopEtcd();
         EXPECT_TRUE(cluster().WaitForExpectedResult(
             [&] {
@@ -530,8 +536,15 @@ TEST_P(SubmasterMigrationFaultTest, RecoversPersistedMigrationFromPrewarm) {
                        !EtcdHelper::ProbeQuorum(mount_key, 800);
             },
             15000, 500));
-        EXPECT_EQ(Get(key),
-                  std::optional<std::string>("before-migration-fault"));
+        EXPECT_TRUE(cluster().WaitForExpectedResult(
+            [&] {
+                const auto result = old_owner.ExistKey(key);
+                return !result &&
+                       result.error() ==
+                           ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            },
+            15000, 200))
+            << "the donor still served reads after losing its lease";
         cluster().ContEtcd();
         ASSERT_TRUE(cluster().WaitForExpectedResult(
             [&] { return EtcdHelper::ProbeQuorum(mount_key, 800); }, 30000,

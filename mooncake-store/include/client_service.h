@@ -1049,7 +1049,7 @@ class Client {
         const std::vector<Replica::Descriptor>& replica_list);
 
     std::unordered_set<std::string> GetLocalEndpoints() const {
-        std::lock_guard<std::mutex> lock(mounted_segments_mutex_);
+        std::lock_guard<std::mutex> lock(mounted_segments_view_mutex_);
         std::unordered_set<std::string> endpoints;
         for (const auto& [segment_id, segment] : mounted_segments_) {
             endpoints.insert(segment.te_endpoint);
@@ -1399,8 +1399,11 @@ class Client {
     // (notably a striped vsegment) before writing ordinary target replicas.
     std::shared_ptr<ClientBufferAllocator> replica_transfer_staging_allocator_;
 
-    // Mutex to protect mounted_segments_
+    // Serializes mount, remount and unmount, including their RPCs.
     mutable std::mutex mounted_segments_mutex_;
+    // Replica selection only takes this mutex. Writers take it while holding
+    // mounted_segments_mutex_ and only for in-memory updates of the map.
+    mutable std::mutex mounted_segments_view_mutex_;
     std::unordered_map<UUID, Segment, boost::hash<UUID>> mounted_segments_;
 
     // Segments in graceful unmount: readable by remote peers, not allocatable

@@ -58,6 +58,9 @@ class Subprocess {
     void Stop();       // SIGSTOP: freeze the node in place
     void Cont();       // SIGCONT: resume a frozen node
 
+    // Waits for the child to report that SIGSTOP has taken effect.
+    bool WaitStopped(int timeoutMs);
+
     // Waits for the process to exit. Returns the wait status: exit code, or
     // 128 + signal number when killed by a signal. std::nullopt on timeout.
     std::optional<int> WaitExit(int timeoutMs);

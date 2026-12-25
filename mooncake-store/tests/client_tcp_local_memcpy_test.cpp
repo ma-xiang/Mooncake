@@ -12,6 +12,7 @@
 
 #include "allocator.h"
 #include "client_service.h"
+#include "mooncake_logging.h"
 #include "test_server_helpers.h"
 #include "types.h"
 #include "common/client_buffer_allocation.h"
@@ -56,6 +57,17 @@ class VLogGuard {
 
 class StrategyCaptureSink : public google::LogSink {
    public:
+    void StartCapture() {
+        mooncake::logging::FlushAsyncLogs();
+        google::AddLogSink(this);
+    }
+
+    void StopCapture() {
+        // Transfer strategy messages go through the asynchronous log queue.
+        mooncake::logging::FlushAsyncLogs();
+        google::RemoveLogSink(this);
+    }
+
     void send(google::LogSeverity severity, const char* full_filename,
               const char* base_filename, int line, const struct ::tm* tm_time,
               const char* message, size_t message_len) override {
@@ -304,7 +316,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest, P2PLocalReplicaUsesLocalMemcpy) {
     LogReplicaDiagnostics("[P2P]", prepared.replica);
 
     StrategyCaptureSink sink;
-    google::AddLogSink(&sink);
+    sink.StartCapture();
 
     std::vector<char> out(prepared.payload.size(), '\0');
     std::vector<Slice> read_slices;
@@ -313,7 +325,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest, P2PLocalReplicaUsesLocalMemcpy) {
     auto get =
         runtime_.client->Get(prepared.key, prepared.query_result, read_slices);
 
-    google::RemoveLogSink(&sink);
+    sink.StopCapture();
 
     ASSERT_TRUE(get.has_value()) << "Get failed: " << toString(get.error());
     ASSERT_EQ(std::memcmp(out.data(), prepared.payload.data(), out.size()), 0);
@@ -340,7 +352,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest, MetadataLocalReplicaUsesLocalMemcpy) {
         runtime_.client->IsReplicaOnLocalMemory(prepared.replica);
 
     StrategyCaptureSink sink;
-    google::AddLogSink(&sink);
+    sink.StartCapture();
 
     std::vector<char> out(prepared.payload.size(), '\0');
     std::vector<Slice> read_slices;
@@ -349,7 +361,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest, MetadataLocalReplicaUsesLocalMemcpy) {
     auto get =
         runtime_.client->Get(prepared.key, prepared.query_result, read_slices);
 
-    google::RemoveLogSink(&sink);
+    sink.StopCapture();
 
     ASSERT_TRUE(get.has_value()) << "Get failed: " << toString(get.error());
     ASSERT_EQ(std::memcmp(out.data(), prepared.payload.data(), out.size()), 0);
@@ -376,7 +388,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest,
     ASSERT_FALSE(runtime_.client->IsReplicaOnLocalMemory(prepared.replica));
 
     StrategyCaptureSink sink;
-    google::AddLogSink(&sink);
+    sink.StartCapture();
 
     std::vector<char> out(prepared.payload.size(), '\0');
     std::vector<Slice> read_slices;
@@ -385,7 +397,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest,
     auto get =
         runtime_.client->Get(prepared.key, prepared.query_result, read_slices);
 
-    google::RemoveLogSink(&sink);
+    sink.StopCapture();
 
     ASSERT_TRUE(get.has_value()) << "Get failed: " << toString(get.error());
     ASSERT_EQ(std::memcmp(out.data(), prepared.payload.data(), out.size()), 0);
@@ -413,7 +425,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest,
     ASSERT_FALSE(runtime_.client->IsReplicaOnLocalMemory(prepared.replica));
 
     StrategyCaptureSink sink;
-    google::AddLogSink(&sink);
+    sink.StartCapture();
 
     std::vector<char> out(prepared.payload.size(), '\0');
     std::vector<Slice> read_slices;
@@ -422,7 +434,7 @@ TEST_F(TcpLocalMemcpyAutoEnableTest,
     auto get =
         runtime_.client->Get(prepared.key, prepared.query_result, read_slices);
 
-    google::RemoveLogSink(&sink);
+    sink.StopCapture();
 
     ASSERT_TRUE(get.has_value()) << "Get failed: " << toString(get.error());
     ASSERT_EQ(std::memcmp(out.data(), prepared.payload.data(), out.size()), 0);
@@ -477,7 +489,7 @@ TEST_P(HotCacheRedirectStrategyTest, CacheHitUsesLocalMemcpy) {
         std::chrono::steady_clock::now() + std::chrono::seconds(60));
 
     StrategyCaptureSink sink;
-    google::AddLogSink(&sink);
+    sink.StartCapture();
 
     std::vector<char> out(payload.size(), '\0');
     std::vector<Slice> read_slices;
@@ -485,7 +497,7 @@ TEST_P(HotCacheRedirectStrategyTest, CacheHitUsesLocalMemcpy) {
 
     auto get = runtime_.client->Get(key, query_result, read_slices);
 
-    google::RemoveLogSink(&sink);
+    sink.StopCapture();
 
     ASSERT_TRUE(get.has_value()) << "Get failed: " << toString(get.error());
     ASSERT_EQ(std::memcmp(out.data(), payload.data(), out.size()), 0);

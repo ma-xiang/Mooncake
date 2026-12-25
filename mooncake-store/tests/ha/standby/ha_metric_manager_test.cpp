@@ -429,6 +429,68 @@ TEST_F(HAMetricManagerTest, WriterOwnershipAndRangeSerialization) {
     EXPECT_EQ(mgr.get_writer_runtime().retry_count, before + 3);
 }
 
+TEST_F(HAMetricManagerTest, SubmasterMetricsAreRenderedOnlyWhenEnabled) {
+    M().update_submaster_runtime([](auto& submaster) { submaster = {}; });
+    EXPECT_EQ(std::string::npos,
+              M().serialize_metrics().find("ha_submaster_"));
+
+    M().update_submaster_runtime([](auto& submaster) {
+        submaster.enabled = true;
+        submaster.cold_starts = 1;
+        submaster.cold_start_blocked = 2;
+        submaster.live_standby_copies = 3;
+        submaster.expected_standby_copies = 4;
+        submaster.under_replicated_partitions = 5;
+        submaster.rebalance_paused_for_coverage = true;
+        submaster.snapshot_retry_exhausted = 6;
+        submaster.snapshot_jobs_expired = 7;
+        submaster.snapshot_degraded_partitions = 8;
+        submaster.prune_backlog_batches = 9;
+        submaster.assignments = 10;
+        submaster.expected_assignments = 11;
+        submaster.handoffs_ready = 12;
+        submaster.handoff_duration_ms = 13;
+        submaster.handoffs_overdue = 14;
+    });
+    const std::string text = M().serialize_metrics();
+    const std::vector<std::pair<const char*, int64_t>> expected = {
+        {"ha_submaster_cold_starts_total", 1},
+        {"ha_submaster_cold_start_blocked_total", 2},
+        {"ha_submaster_live_standby_slots", 3},
+        {"ha_submaster_expected_standby_slots", 4},
+        {"ha_submaster_under_replicated_partitions", 5},
+        {"ha_submaster_rebalance_paused_for_coverage", 1},
+        {"ha_submaster_snapshot_retry_exhausted_total", 6},
+        {"ha_submaster_snapshot_jobs_expired_total", 7},
+        {"ha_submaster_snapshot_degraded_partitions", 8},
+        {"ha_submaster_prune_backlog_batches", 9},
+        {"ha_submaster_assignments", 10},
+        {"ha_submaster_expected_assignments", 11},
+        {"ha_submaster_handoffs_ready_total", 12},
+        {"ha_submaster_handoff_duration_ms_total", 13},
+        {"ha_submaster_handoffs_overdue_total", 14},
+    };
+    for (const auto& [name, value] : expected) {
+        SCOPED_TRACE(name);
+        EXPECT_EQ(value, FindSerializedMetricValue(text, name));
+    }
+    for (const char* counter :
+         {"ha_submaster_cold_starts_total", "ha_submaster_handoffs_ready_total"}) {
+        EXPECT_NE(std::string::npos,
+                  text.find(std::string("# TYPE ") + counter + " counter\n"));
+    }
+    for (const char* gauge :
+         {"ha_submaster_assignments", "ha_submaster_live_standby_slots"}) {
+        EXPECT_NE(std::string::npos,
+                  text.find(std::string("# TYPE ") + gauge + " gauge\n"));
+    }
+
+    // A disabled submaster runtime hides every ha_submaster_* series again.
+    M().update_submaster_runtime([](auto& submaster) { submaster = {}; });
+    EXPECT_EQ(std::string::npos,
+              M().serialize_metrics().find("ha_submaster_"));
+}
+
 }  // namespace mooncake::test
 
 int main(int argc, char** argv) {

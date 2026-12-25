@@ -19,7 +19,11 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
+
+#include <cstddef>
+#include <fstream>
 
 namespace mooncake {
 namespace st {
@@ -29,40 +33,74 @@ TestPortAllocator &TestPortAllocator::Instance() {
     return instance;
 }
 
-int TestPortAllocator::Reserve(const std::string &role) {
+int TestPortAllocator::Reserve(const std::string &) {
     std::lock_guard<std::mutex> guard(mutex_);
-    for (int attempt = 0; attempt < 64; ++attempt) {
-        int fd = socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) {
+    int ephemeral_start = 32768;
+    int ephemeral_end = 60999;
+    std::ifstream range("/proc/sys/net/ipv4/ip_local_port_range");
+    int start = 0;
+    int end = 0;
+    if (range >> start >> end) {
+        ephemeral_start = start;
+        ephemeral_end = end;
+    }
+
+    constexpr int kMinPort = 10000;
+    constexpr int kPortCount = 65536 - kMinPort;
+    if (next_port_offset_ < 0) {
+        next_port_offset_ = getpid() % kPortCount;
+    }
+    for (int attempt = 0; attempt < kPortCount; ++attempt) {
+        const int offset = (next_port_offset_ + attempt) % kPortCount;
+        const int port = kMinPort + offset;
+        if (port >= ephemeral_start && port <= ephemeral_end) {
+            continue;
+        }
+
+        const int reservation = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (reservation < 0) {
+            return -1;
+        }
+        sockaddr_un lease{};
+        lease.sun_family = AF_UNIX;
+        const std::string name = "mooncake-st-port-" + std::to_string(port);
+        name.copy(lease.sun_path + 1, sizeof(lease.sun_path) - 1);
+        const auto lease_len =
+            offsetof(sockaddr_un, sun_path) + 1 + name.size();
+        if (bind(reservation, reinterpret_cast<sockaddr *>(&lease), lease_len) !=
+            0) {
+            close(reservation);
+            continue;
+        }
+
+        const int probe = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (probe < 0) {
+            close(reservation);
             return -1;
         }
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
-        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        addr.sin_port = 0;
-        if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-            close(fd);
-            continue;
+        addr.sin_addr.s_addr = htonl(INADDR_ANY);
+        addr.sin_port = htons(port);
+        const bool available =
+            bind(probe, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0;
+        close(probe);
+        if (available) {
+            reservations_.push_back(reservation);
+            next_port_offset_ = (offset + 1) % kPortCount;
+            return port;
         }
-        socklen_t len = sizeof(addr);
-        if (getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-            close(fd);
-            continue;
-        }
-        const int port = ntohs(addr.sin_port);
-        close(fd);
-        if (port <= 0 || leased_.count(port) > 0) {
-            continue;
-        }
-        leased_[port] = role;
-        return port;
+        close(reservation);
     }
     return -1;
 }
 
 void TestPortAllocator::ReleaseAll() {
     std::lock_guard<std::mutex> guard(mutex_);
-    leased_.clear();
+    for (const int fd : reservations_) {
+        close(fd);
+    }
+    reservations_.clear();
 }
 
 }  // namespace st

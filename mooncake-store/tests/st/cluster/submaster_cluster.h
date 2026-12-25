@@ -126,6 +126,7 @@ class SubmasterCluster {
     void StopEtcd();  // SIGSTOP all members
     void ContEtcd();  // SIGCONT all members
     void KillEtcd();  // SIGKILL all members
+    // Sends SIGSTOP and waits for the member to report itself stopped.
     bool StopEtcdMember(uint32_t index);
     bool KillEtcdMember(uint32_t index);
     bool EtcdAlive();
