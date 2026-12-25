@@ -81,6 +81,7 @@ endfunction()
 
 add_store_test(buffer_allocator_test buffer_allocator_test.cpp)
 add_store_test(vsegment_test vsegment_test.cpp)
+add_store_test(vsegment_pure_helpers_test vsegment_pure_helpers_test.cpp)
 add_store_test(vsegment_reconcile_pending_test
                vsegment_reconcile_pending_test.cpp)
 add_store_test(weight_management_contract_test
@@ -339,7 +340,14 @@ add_store_test(cvm_ha_policy_test cvm_ha_policy_test.cpp)
 add_store_test(cvm_ha_policy_planner_test cvm_ha_policy_planner_test.cpp)
 add_store_test(cvm_partition_logic_test cvm_partition_logic_test.cpp)
 add_store_test(cvm_partition_handoff_test cvm_partition_handoff_test.cpp)
+add_store_test(cvm_partition_handoff_edge_test
+               cvm_partition_handoff_edge_test.cpp)
 add_store_test(cvm_etcd_view_store_codec_test cvm_etcd_view_store_codec_test.cpp)
+add_store_test(cvm_types_layout_test cvm_types_layout_test.cpp)
+add_store_test(cvm_ha_policy_takeover_test cvm_ha_policy_takeover_test.cpp)
+add_store_test(cvm_route_codec_edge_test cvm_route_codec_edge_test.cpp)
+add_store_test(partition_snapshot_rpc_service_test
+               partition_snapshot_rpc_service_test.cpp)
 add_ha_test(cvm_partition_assignments_view_test
             cvm_partition_assignments_view_test.cpp)
 add_store_test(object_part_test object_part_test.cpp)
@@ -496,15 +504,23 @@ add_ha_test(batch_oplog_snapshot_types_test
             ha/snapshot/batch_oplog/metadata_test.cpp)
 add_ha_test(batch_oplog_snapshot_codec_test
             ha/snapshot/batch_oplog/codec_test.cpp)
+add_ha_test(batch_oplog_snapshot_writer_edge_test
+             ha/snapshot/batch_oplog/writer_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_writer_test
             ha/snapshot/batch_oplog/writer_test.cpp)
+add_ha_test(batch_oplog_snapshot_provider_edge_test
+             ha/snapshot/batch_oplog/provider_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_provider_test
             ha/snapshot/batch_oplog/provider_test.cpp)
+add_ha_test(batch_oplog_snapshot_publisher_edge_test
+             ha/snapshot/batch_oplog/publisher_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_publisher_test
             ha/snapshot/batch_oplog/publisher_test.cpp)
 add_ha_test(batch_oplog_pruning_coordinator_test
             ha/snapshot/batch_oplog/pruning_coordinator_test.cpp)
 add_ha_test(batch_oplog_snapshot_gc_test ha/snapshot/batch_oplog/gc_test.cpp)
+add_ha_test(batch_oplog_gc_pruning_edge_test
+             ha/snapshot/batch_oplog/gc_pruning_edge_test.cpp)
 add_ha_test(batch_oplog_snapshot_coordinator_test
             ha/snapshot/batch_oplog/coordinator_test.cpp)
 add_ha_test(batch_oplog_snapshot_promotion_test
@@ -689,15 +705,24 @@ add_ha_test(standby_metadata_store_test
 add_ha_test(standby_controller_test ha/standby/standby_controller_test.cpp)
 add_ha_test(oplog_applier_test ha/oplog/oplog_applier_test.cpp)
 add_ha_test(oplog_types_test ha/oplog/oplog_types_test.cpp)
+add_ha_test(oplog_types_edge_test ha/oplog/oplog_types_edge_test.cpp)
 add_ha_test(oplog_batch_codec_test ha/oplog/oplog_batch_codec_test.cpp)
+add_ha_test(oplog_batch_types_test ha/oplog/oplog_batch_types_test.cpp)
+add_ha_test(oplog_batch_standby_reader_edge_test
+             ha/oplog/oplog_batch_standby_reader_edge_test.cpp)
 add_ha_test(oplog_batch_standby_reader_test
             ha/oplog/oplog_batch_standby_reader_test.cpp)
 add_ha_test(ordered_oplog_writer_test ha/oplog/ordered_oplog_writer_test.cpp)
 target_link_libraries(ordered_oplog_writer_test PRIVATE aio)
+add_ha_test(ordered_oplog_writer_edge_test
+            ha/oplog/ordered_oplog_writer_edge_test.cpp)
+target_link_libraries(ordered_oplog_writer_edge_test PRIVATE aio)
 if(MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ha_metric_manager_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
   target_compile_definitions(ordered_oplog_writer_test
+                             PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
+  target_compile_definitions(ordered_oplog_writer_edge_test
                              PRIVATE MOONCAKE_ENABLE_OPLOG_PERF_METRICS)
 endif()
 add_executable(
@@ -718,6 +743,8 @@ target_link_libraries(shutdown_request_test PRIVATE glog::glog gtest gtest_main
                                                     pthread)
 add_test(NAME shutdown_request_test COMMAND shutdown_request_test)
 add_ha_test(master_service_ha_test ha/master_service_ha_test.cpp)
+add_ha_test(master_service_inter_master_allocation_test
+            master_service_inter_master_allocation_test.cpp)
 
 # Drives several CvmController instances against a real etcd. It takes
 # --etcd_endpoints and brings its own main() to parse it, so gtest_main is not
@@ -824,8 +851,8 @@ set_tests_properties(store_lease_etcd_test PROPERTIES TIMEOUT 300)
 foreach(
   target
   hot_standby_service_test oplog_applier_test oplog_batch_codec_test
-  oplog_batch_standby_reader_test oplog_batch_storage_test
-  ordered_oplog_writer_test)
+  oplog_batch_standby_reader_test oplog_batch_standby_reader_edge_test
+  oplog_batch_storage_test ordered_oplog_writer_test)
   target_link_libraries(${target} PRIVATE Mooncake::xxhash)
 endforeach()
 
@@ -841,3 +868,26 @@ target_include_directories(hf3fs_resource_manager_test BEFORE
 target_link_libraries(hf3fs_resource_manager_test PRIVATE gtest gtest_main
                                                           pthread)
 add_test(NAME hf3fs_resource_manager_test COMMAND hf3fs_resource_manager_test)
+
+# Incremental-coverage UT: request-validation, local health-socket and
+# in-memory member-table paths that need no etcd cluster or hardware.
+add_store_test(cvm_http_server_api_test cvm_http_server_api_test.cpp)
+add_store_test(submaster_watchdog_health_test
+               submaster_watchdog_health_test.cpp)
+add_store_test(inter_master_rpc_members_test
+               inter_master_rpc_members_test.cpp)
+
+# Incremental-coverage UT round 2: HTTP routes, RPC member table, watchdog
+# socket edges, controller local views and etcd-view-store entry points.
+add_store_test(cvm_http_server_routes_test cvm_http_server_routes_test.cpp)
+add_store_test(inter_master_rpc_edges_test inter_master_rpc_edges_test.cpp)
+add_store_test(submaster_watchdog_edges_test
+               submaster_watchdog_edges_test.cpp)
+add_store_test(cvm_controller_local_view_test
+               cvm_controller_local_view_test.cpp)
+add_store_test(etcd_view_store_entrypoints_test
+               etcd_view_store_entrypoints_test.cpp)
+
+# Incremental-coverage integration UT: CVM HTTP surface + EtcdViewStore
+# against a real etcd (skips as a whole when etcd is unreachable).
+add_store_test(cvm_http_server_etcd_test cvm_http_server_etcd_test.cpp)
